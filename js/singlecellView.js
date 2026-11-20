@@ -40,14 +40,15 @@ var slider = el(Slider);
 
 var id = (...arr) => arr.filter(identity);
 
-var getStatusView = el(({loading, error, onReload}) =>
+var getStatusView = el(({loading, error, overlayError, onReload}) =>
 	loading ? div({className: styles.status},
 				img({style: {textAlign: 'center'}, src: spinner})) :
-		// XXX this is broken
-	error ? div({className: styles.status},
+	(error || overlayError) ? div({className: styles.status},
 				iconButton({
 						onClick: onReload,
-						title: 'Error loading data. Click to reload.',
+						title: overlayError ?
+							'Error loading mapped data. Click to retry.' :
+							'Error loading visualization data.',
 						ariaHidden: 'true'},
 					icon('warning'))) :
 	null);
@@ -142,7 +143,10 @@ export default el(class SinglecellView extends PureComponent {
 		scale: null,
 		showControls: true,
 		radius: 1.5,
-		overlayRadius: 3
+		overlayRadius: 3,
+		overlayLoading: false,
+		overlayError: false,
+		error: false
 	};
 	//	For displaying FPS
 	onParentMousedown = e => {
@@ -155,6 +159,38 @@ export default el(class SinglecellView extends PureComponent {
 			}
 		}
 	};
+	startOverlayFetch() {
+		this.setState({overlayLoading: true, overlayError: false});
+		getOverlay(this.props.overlay).subscribe(
+			({ipc, originalFilename, overlayCount}) => {
+				try {
+					var table = tableFromIPC(ipc);
+					var names = pluck(table.schema.fields, 'name');
+					var dicts = table.batches[0].data.children.map(f =>
+						f.dictionary && f.dictionary.toArray());
+					var ordered = table.schema.fields.map(f => !!f.type?.isOrdered);
+					var data = pluck(table.batches[0].data.children, 'values');
+					var overlay = assoc(assoc(object(names, data), '_dicts',
+						object(names, dicts)), '_ordered', object(names, ordered));
+					var overlayVars = without(names, 'x', 'y');
+					var overlayFilters = overlayVars.length ?
+						[{var: overlayVars[0], filtered: []}] : [];
+					this.setState({overlayRadius: defaultOverlayRadius(overlay.x.length),
+						overlayLoading: false, overlayError: false});
+					this.props.onState(state => merge(state, {overlay, overlayFilters,
+						...(originalFilename ? {overlayTitle: originalFilename} : {}),
+						...(overlayCount != null ? {overlayCount} : {})}));
+				} catch(e) {
+					console.error('overlay parse error', e);
+					this.setState({overlayLoading: false, overlayError: true});
+				}
+			},
+			err => {
+				console.error('overlay load error', err);
+				this.setState({overlayLoading: false, overlayError: true});
+			});
+	}
+	onReload = () => this.startOverlayFetch();
 	componentDidMount() {
 		window.addEventListener('message', this.onParentMousedown);
 		getImageMeta(this.props.image).subscribe(
@@ -166,34 +202,9 @@ export default el(class SinglecellView extends PureComponent {
 			},
 			() => this.setState({error: true})
 		);
-		this.props.overlay &&
-			getOverlay(this.props.overlay).subscribe(
-				({ipc, originalFilename, overlayCount}) => {
-					try {
-						var table = tableFromIPC(ipc);
-						var names = pluck(table.schema.fields, 'name');
-						var dicts = table.batches[0].data.children.map(f =>
-							f.dictionary && f.dictionary.toArray());
-						var ordered = table.schema.fields.map(f => !!f.type?.isOrdered);
-						var data = pluck(table.batches[0].data.children, 'values');
-						var overlay = assoc(assoc(object(names, data), '_dicts',
-							object(names, dicts)), '_ordered', object(names, ordered));
-						var overlayVars = without(names, 'x', 'y');
-						var overlayFilters = overlayVars.length ?
-							[{var: overlayVars[0], filtered: []}] : [];
-						this.setState({overlayRadius: defaultOverlayRadius(overlay.x.length)});
-						this.props.onState(state => merge(state, {overlay, overlayFilters,
-							...(originalFilename ? {overlayTitle: originalFilename} : {}),
-							...(overlayCount != null ? {overlayCount} : {})}));
-					} catch(e) {
-						console.error('overlay parse error', e);
-						this.setState({error: true});
-					}
-				},
-				err => {
-					console.error('overlay load error', err);
-					this.setState({error: true});
-				});
+		if (this.props.overlay) {
+			this.startOverlayFetch();
+		}
 		this.intervalId =  Let((lastPixelRatio = window.devicePixelRatio) =>
 			setInterval(() => {
 			  if (window.devicePixelRatio !== lastPixelRatio) {
@@ -322,11 +333,11 @@ export default el(class SinglecellView extends PureComponent {
 			{image, state, onState, onShadow, title: titleProp} = this.props,
 			{hidden, referenceFilters = [], layer, imageState, overlay,
 				hideOverlay, overlayFilters = [], overlayTitle, overlayCount} = state || {},
-			error = this.state.error,
-			unit = false,
 			{container, hoverTooltip, tooltipFrozen, detailPanel, selectedPoint,
-				showControls, radius, overlayRadius, viewState} = this.state,
-			loading = !imageState,
+				showControls, radius, overlayRadius, viewState,
+				error, overlayLoading, overlayError} = this.state,
+			unit = false,
+			loading = !imageState || overlayLoading,
 			count = get(imageState, 'count'),
 			name = titleProp || get(imageState, 'reference_name');
 
@@ -350,7 +361,7 @@ export default el(class SinglecellView extends PureComponent {
 				...(detailPanel ?
 					[detailPanelView(detailPanel, this.onCloseDetail)]
 					: []),
-				getStatusView({loading, error, onReload, key: 'status'}),
+				getStatusView({loading, error, overlayError, onReload, key: 'status'}),
 				tiledScatterplot({...handlers, onViewState, onDeck, onTileData,
 					onTooltip, onOverlayTooltip: this.onOverlayTooltip,
 					onTooltipClick: this.onTooltipClick, onDetailPanel: this.onDetailPanel,
