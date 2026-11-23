@@ -52,7 +52,7 @@
     <div class="base-content">
     {% block base_content %}{% endblock %}
     </div>
-    {% include "site_footer.html" %}
+    {% block site_footer %}{% include "site_footer.html" %}{% endblock %}
     <button class="feedback-fab" onclick="document.getElementById('feedback-dialog').showModal()">Give feedback</button>
     <dialog id="feedback-dialog" class="feedback-dialog">
       <h2 class="feedback-dialog-title">Give feedback</h2>
