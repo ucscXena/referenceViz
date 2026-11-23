@@ -697,10 +697,10 @@ def download_projection(request, pk):
 
 
 @login_required
-def download_result(request, pk):
-    """Presigned download for the UCE embedding h5ad (admin use)."""
-    job = get_object_or_404(Job, pk=str(pk), user=request.user)
-    s3_uri = job.uce_s3_uri()
+def download_embedding(request, pk):
+    """Presigned download for a specific UCE embedding h5ad."""
+    embedding = get_object_or_404(UCEEmbedding, pk=str(pk), job__user=request.user)
+    s3_uri = embedding.uce_s3_uri()
     if not s3_uri:
         from django.http import Http404
         raise Http404

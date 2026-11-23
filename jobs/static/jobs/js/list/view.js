@@ -157,9 +157,17 @@ function downloadCellContent(proj, job, dispatch) {
 }
 
 function referenceCell(proj) {
+  const versionLabel = proj.reference_version && proj.embedding_id
+    ? h('span', {
+        class: 'ref-version-label',
+        onclick: e => { if ((e.ctrlKey || e.metaKey) && proj.embedding_id) { e.preventDefault(); window.location.href = `/jobs/embeddings/${proj.embedding_id}/download/`; } }
+      }, proj.reference_version)
+    : proj.reference_version
+      ? h('span', { class: 'ref-version-label' }, proj.reference_version)
+      : null
   return h('td', null,
     proj.reference_name,
-    proj.reference_version ? [h('br', null), h('span', { class: 'ref-version-label' }, proj.reference_version)] : null)
+    versionLabel ? [h('br', null), versionLabel] : null)
 }
 
 function renderJobRows(job, isAlt, selected, dispatch) {

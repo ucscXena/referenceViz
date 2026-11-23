@@ -138,11 +138,11 @@ def retry_uce_action(modeladmin, request, queryset):
 
 @admin.register(Job)
 class JobAdmin(admin.ModelAdmin):
-    list_display = ('short_id', 'user', 'filename_display', 'status', 'batch_job_link', 'created_at', 'uce_download_link')
+    list_display = ('short_id', 'user', 'filename_display', 'status', 'batch_job_link', 'created_at')
     list_filter = ('status',)
     search_fields = ('=user__username',)
     ordering = ('-created_at',)
-    readonly_fields = ('id', 'batch_job_links', 'created_at', 'updated_at', 'uce_download_link', 'system_prompt_link')
+    readonly_fields = ('id', 'batch_job_links', 'created_at', 'updated_at', 'system_prompt_link')
     inlines = [UCEEmbeddingInline, ProjectionInline]
     actions = [retry_uce_action]
     change_list_template = 'admin/jobs/job/change_list.html'
@@ -362,11 +362,6 @@ class JobAdmin(admin.ModelAdmin):
             except Exception:
                 pass
         return form
-
-    def uce_download_link(self, obj):
-        return _presigned_link(obj.uce_s3_uri(), 'Download UCE')
-    uce_download_link.short_description = 'UCE Embedding'
-
 
 @admin.register(UCEModel)
 class UCEModelAdmin(admin.ModelAdmin):
