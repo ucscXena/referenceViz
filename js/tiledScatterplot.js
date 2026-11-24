@@ -4,7 +4,6 @@ import DeckGL from '@deck.gl/react';
 import {OrthographicView} from '@deck.gl/core';
 import {ScatterplotLayer} from '@deck.gl/layers';
 import {DataFilterExtension} from '@deck.gl/extensions';
-var scatterplotLayer = ({id, ...props}) => new ScatterplotLayer({id, ...props});
 import {COORDINATE_SYSTEM} from '@deck.gl/core';
 import {TileLayer} from '@deck.gl/geo-layers';
 import {debounce} from './rx';
@@ -13,6 +12,7 @@ import '@luma.gl/debug';
 import upng from 'upng-js';
 import {phenotypeScale, categoryMore, categoryMoreRgb, sampleViridis, matchedRefCodes} from './colorScales';
 import {RGBToHex} from './color_helper.js';
+import SplatLayer, {texelPx} from './splatLayer';
 
 var deckGL = el(DeckGL);
 
@@ -21,59 +21,177 @@ var get16Value = ({data, width}) =>
 	(x, y) => Let((offset = (x + y * width) << 1) =>
 					(data[offset] << 8) + data[offset + 1]);
 
-var getValue = png => png.depth > 8 ? get16Value(png) : get8Value(png);
 
-function getCoords(colorPng, filterPngs) {
-	const {width, height} = colorPng,
-		getColorValue = getValue(colorPng),
-		getFilterValues = filterPngs.map(getValue),
-		pts = [];
+// Tile decoding and point extraction run in a worker (see tileWorker.js).
+const tileWorker = new Worker(new URL('./tileWorker.js', import.meta.url));
+const workerRequests = new Map(); // id -> {resolve, reject}
+let nextRequestId = 0;
+tileWorker.onmessage = ({data: {id, result, error}}) => {
+	var {resolve, reject} = workerRequests.get(id);
+	workerRequests.delete(id);
+	if (error) { reject(new Error(error)); } else { resolve(result); }
+};
+var callWorker = msg => new Promise((resolve, reject) => {
+	var id = nextRequestId++;
+	workerRequests.set(id, {resolve, reject});
+	tileWorker.postMessage({...msg, id});
+});
 
-	for (let j = 0; j < height; j++)  {
-		for (let i = 0; i < width; ++i) {
-			var c = getColorValue(i, j);
-			if (!c) { continue; }
-			// 0 is "no data". Decrement to get ordinal scale.
-			var fs = getFilterValues.map(fn => fn(i, j));
-			if (fs.every(f => f)) {
-				pts.push([i, j, c - 1, ...fs.map(f => f - 1)]);
-			}
+// {width, height, values: Uint16Array}, or null if there's no such tile.
+var decodeTile = url => callWorker({op: 'decode', url});
+
+// A tile's points as typed arrays (positions in tile pixels, codes, and
+// filter codes, the latter two decremented so 0 is the first category).
+var tilePoints = (url, filterUrls) => callWorker({op: 'points', url, filterUrls});
+
+// One cached value per key object, recomputed when any dep changes (===).
+var cacheBy = fn => Let((cache = new WeakMap()) => (key, ...deps) =>
+	Let((hit = cache.get(key)) =>
+		hit && hit.deps.every((d, i) => d === deps[i]) ? hit.value :
+		Let((value = fn(key, ...deps)) => (cache.set(key, {deps, value}), value))));
+
+var pointColors = cacheBy(({length, codes}, colorfn) => {
+	const rgba = new Uint8Array(4 * length), rgbs = new Map();
+	for (let i = 0; i < length; ++i) {
+		const c = codes[i];
+		if (!rgbs.has(c)) { rgbs.set(c, colorfn.rgb(c)); }
+		const [r, g, b] = rgbs.get(c);
+		rgba[4 * i] = r; rgba[4 * i + 1] = g; rgba[4 * i + 2] = b; rgba[4 * i + 3] = 255;
+	}
+	return rgba;
+});
+
+// 0 where a reference filter hides the point, else 1. filterRange is [1, 1].
+var pointFilterValues = cacheBy(({length, filters}, referenceFilters) => {
+	const hidden = referenceFilters.map(f => new Set(f.filtered)),
+		values = new Float32Array(3 * length).fill(1);
+	hidden.forEach((h, f) => {
+		for (let i = 0; i < length; ++i) {
+			if (h.has(filters[f][i])) { values[3 * i + f] = 0; }
+		}
+	});
+	return values;
+});
+
+// Highlighted categories ('hidden' in the props, for historical reasons) draw
+// 3 px larger.
+
+// The highlighted points of a tile, with indices into the tile's points for
+// picking. Drawn over the splat layer.
+var highlightSubset = cacheBy(({length, positions, codes}, highlight) => {
+	const big = new Set(highlight);
+	let n = 0;
+	for (let i = 0; i < length; ++i) { if (big.has(codes[i])) { ++n; } }
+	const sub = {length: n, positions: new Float32Array(2 * n), codes: new Uint32Array(n),
+		indices: new Uint32Array(n), filters: []};
+	for (let i = 0, k = 0; i < length; ++i) {
+		if (big.has(codes[i])) {
+			sub.positions[2 * k] = positions[2 * i];
+			sub.positions[2 * k + 1] = positions[2 * i + 1];
+			sub.codes[k] = codes[i];
+			sub.indices[k] = i;
+			++k;
 		}
 	}
-	return pts;
+	return sub;
+});
+
+var pointRadii = cacheBy(({length, codes}, highlight, radius) => {
+	const big = new Set(highlight), radii = new Float32Array(length);
+	for (let i = 0; i < length; ++i) { radii[i] = big.has(codes[i]) ? radius + 3 : radius; }
+	return radii;
+});
+
+// Scatterplot that draws only while a texel is in (minTexelPx, maxTexelPx]
+// CSS px. The finest level uses it as a twin of the splat layer, so which one
+// draws is decided per frame, with no re-render.
+class GatedScatterplotLayer extends ScatterplotLayer {
+	static layerName = 'GatedScatterplotLayer';
+	static defaultProps = {
+		minTexelPx: {type: 'number', value: 0},
+		maxTexelPx: {type: 'number', value: Infinity},
+		tileScale: {type: 'number', value: 1}
+	};
+	draw(opts) {
+		var s = texelPx(this.context.viewport, this.props.tileScale);
+		if (s > this.props.minTexelPx && s <= this.props.maxTexelPx) {
+			super.draw(opts);
+		}
+	}
 }
 
-var filterFn = referenceFilters =>
-	Let((hiddenSets = referenceFilters.map(f => new Set(f.filtered))) =>
-		d => [0, 1, 2].map(i =>
-			i < hiddenSets.length && hiddenSets[i].has(d[3 + i]) ? 0 : 1));
+// Binary data for a tile's scatterplot. Cached, because deck re-uploads every
+// attribute when the data object changes, e.g. on each tick of the radius
+// slider. Radius is only a dep while highlighting (per-point radii).
+var scatterData = cacheBy((binary, colorfn, highlight, referenceFilters, highlightRadius) => ({
+	length: binary.length,
+	indices: binary.indices, // into the tile's points, if this is a subset
+	attributes: {
+		getPosition: {value: binary.positions, size: 2},
+		getFillColor: {value: pointColors(binary, colorfn), size: 4},
+		...(highlight.length ?
+			{getRadius: {value: pointRadii(binary, highlight, highlightRadius), size: 1}} : {}),
+		...(referenceFilters.length ?
+			{getFilterValue: {value: pointFilterValues(binary, referenceFilters), size: 3}} : {})
+	}
+}));
 
-var highlightFn = hideColors =>
-	!hideColors || !hideColors.length ? () => 1 :
-		Let((hidden = new Set(hideColors)) =>
-			([, , c]) => hidden.has(c) ? 0 : 1);
-
-const scatterplotTile = ({data, id, highlight, modelMatrix, colorfn, referenceFilters, radius}) =>
-	scatterplotLayer({
+const scatterplotTile = ({binary, id, highlight, modelMatrix, colorfn, referenceFilters,
+		radius, tileScale, minTexelPx = 0, maxTexelPx = Infinity}) =>
+	new GatedScatterplotLayer({
 		id: `scatter-plot-${id}`,
-		data,
-		modelMatrix: modelMatrix,
+		data: scatterData(binary, colorfn, highlight, referenceFilters,
+			highlight.length ? radius : null),
+		modelMatrix,
+		tileScale,
+		minTexelPx,
+		maxTexelPx,
 		pickable: true,
 		antialiasing: false,
-		getPosition: ([x, y]) =>  [x, y], // XXX switch to passing buffers?
 		radiusUnits: 'pixels',
-		getRadius: highlight.length ?
-			Let((fn = highlightFn(highlight)) => d => fn(d) ? radius : radius + 3) :
-			radius,
+		getRadius: radius,
 		radiusMinPixels: 0.5,
-		getFillColor: ([, , c]) =>  colorfn.rgb(c), // XXX switch to passing buffers?
-		getFilterValue: filterFn(referenceFilters), // XXX switch to passing buffers?
-		filterRange: [[1, 1], [1, 1], [1, 1]],
-		filterEnabled: referenceFilters.length > 0,
-		updateTriggers: {getFilterValue: [referenceFilters], getFillColor: [colorfn],
-			getRadius: [highlight, radius]},
-		extensions: [new DataFilterExtension({filterSize: 3})]
+		...(referenceFilters.length ? {
+			filterRange: [[1, 1], [1, 1], [1, 1]],
+			extensions: [new DataFilterExtension({filterSize: 3})]
+		} : {})
 	});
+
+// Index into the tile's points of a picked point. Highlight layers hold a
+// subset, with indices back into the tile.
+var pointIndex = ({index, sourceLayer}) =>
+	Let((indices = sourceLayer?.props.data?.indices) => indices ? indices[index] : index);
+
+// The splat layers aren't pickable, so for them hover and click look up the
+// point under the cursor in the displayed tiles' pixel values: the nearest
+// occupied cell within the drawn extent of a point (radius plus half a cell,
+// from the cell centre). Returns {px, py, code, tileIndex} or null.
+function splatHit(tiles, tileSize, radius, {coordinate, viewport}) {
+	if (!coordinate) { return null; }
+	const [wx, wy] = coordinate;
+	let best = null;
+	tiles.forEach(({index, content}) => {
+		const img = content && content.neighbours[4].img;
+		if (!img) { return; }
+		const {x, y, z} = index, scale = 1 << z,
+			gx = (wx - (x * tileSize >> z)) * scale,
+			gy = (wy - (y * tileSize >> z)) * scale,
+			reach = radius / texelPx(viewport, 1 / scale) + 0.5,
+			{width, height, values} = img;
+		for (let py = Math.max(0, Math.floor(gy - reach));
+				py <= Math.min(height - 1, Math.floor(gy + reach)); ++py) {
+			for (let px = Math.max(0, Math.floor(gx - reach));
+					px <= Math.min(width - 1, Math.floor(gx + reach)); ++px) {
+				const v = values[px + py * width],
+					d2 = (px + 0.5 - gx) ** 2 + (py + 0.5 - gy) ** 2;
+				if (v && d2 <= reach * reach && (!best || d2 < best.d2)) {
+					best = {d2, px, py, code: v - 1, tileIndex: index};
+				}
+			}
+		}
+	});
+	return best;
+}
 
 // scale and offset
 var getM = (s, [x, y, z = 0]) => [
@@ -86,13 +204,59 @@ var getM = (s, [x, y, z = 0]) => [
 var filterUrl = ({path, index: {x, y, z}, filterLayer, fileformat}) =>
 	`${path}/${filterLayer}-${z}-${y}-${x}.${fileformat}`;
 
-var imgPromise = (url, signal) =>
-	fetch(url, {signal}).then(r => r.blob()).then(b => b.arrayBuffer())
-		.then(b => upng.decode(b));
+// Render sub-pixel radii with SplatLayer (area-correct, no moire) instead of
+// the scatterplot. Highlighted points draw over it as a scatterplot of just
+// those points. Reference filters aren't implemented in the splat shader yet,
+// so they fall back to the scatterplot.
+const SPLAT = true;
+const SPLAT_MAX_RADIUS = 1.5;
+
+var useSplat = (radius, referenceFilters) =>
+	SPLAT && radius < SPLAT_MAX_RADIUS && !referenceFilters.length;
+
+// Decoded color tiles, shared between a tile and the aprons of its neighbours.
+// LRU via Map insertion order. An entry is {promise, done, img}; done and img
+// are set when it settles, so a layer can check synchronously what has
+// arrived. Failures (e.g. no tile past the edge of the data) settle to null.
+const APRON_CACHE_MAX = 100;
+const apronCache = new Map();
+var newEntry = url => Let((entry = {done: false, img: null}) =>
+	Object.assign(entry, {
+		promise: decodeTile(url).catch(() => null)
+			.then(img => Object.assign(entry, {done: true, img}).img)
+	}));
+var cachedImg = url =>
+	Let((hit = apronCache.get(url)) =>
+		hit ? (apronCache.delete(url), apronCache.set(url, hit), hit) :
+		Let((entry = newEntry(url)) => {
+			if (apronCache.size >= APRON_CACHE_MAX) {
+				apronCache.delete(apronCache.keys().next().value);
+			}
+			apronCache.set(url, entry);
+			return entry;
+		}));
+
+// 3x3 neighbourhood, row-major, centre at index 4.
+var neighbourOffsets = [-1, 0, 1].flatMap(dy => [-1, 0, 1].map(dx => [dx, dy]));
+
+var splatTile = ({id, neighbours, width, height, tileSize, colorfn, radius, z,
+		modelMatrix, maxTexelPx}) =>
+	new SplatLayer({
+		id: `splat-${id}`,
+		neighbours,
+		tileSize,
+		colorfn,
+		bounds: [0, height, width, 0],
+		modelMatrix,
+		radius,
+		tileScale: 1 / (1 << z),
+		maxTexelPx,
+		pickable: false
+	});
 
 var tileLayer = ({fileformat, index, levels, name, referenceFilters, opacity, path,
 	highlight, colorfn, size, tileSize, visible, radius,
-	onTileData}) =>
+	onTileData, onViewportTiles}) =>
 	new TileLayer({
 		id: `tile-layer-${index}-${referenceFilters.map(f => f.layer).join('-') || name}`,
 		data: `${path}/${name}-{z}-{y}-{x}.${fileformat}`,
@@ -105,21 +269,33 @@ var tileLayer = ({fileformat, index, levels, name, referenceFilters, opacity, pa
 			}
 		},
 		onViewportLoad: tiles => {
+			onViewportTiles(tiles);
 			onTileData(tiles
 				.filter(t => t.content)
-				.map(t => ({points: t.content, index: t.index})));
+				.map(t => ({binary: t.content.binary, index: t.index})));
 		},
 		getTileData: ({url, signal, index}) => {
-			var colorPromise = imgPromise(url, signal),
-				filterPromises = referenceFilters.map(f =>
-					`p${f.layer}` === name ? colorPromise :
-						imgPromise(filterUrl({filterLayer: `p${f.layer}`, index, fileformat, path}),
-							signal));
-			return Promise.all([colorPromise, ...filterPromises])
-					.then(([colorImg, ...filterImgs]) => {
-				if (signal.aborted) {return null;}
-				// Combine color and filter values: [x, y, colorValue, f1, f2, ...]
-				return getCoords(colorImg, filterImgs);
+			var {x, y, z} = index,
+				// Neighbours supply the splat apron. Cached, and not aborted with
+				// this tile, since they're shared with other tiles. Only the
+				// centre is awaited here; the splat layer fills in the rest of
+				// the apron as they arrive.
+				neighbours = neighbourOffsets.map(([dx, dy]) =>
+					dx === 0 && dy === 0 ? cachedImg(url) :
+					x + dx < 0 || y + dy < 0 ? null :
+					cachedImg(filterUrl({filterLayer: name, fileformat, path,
+						index: {x: x + dx, y: y + dy, z}}))),
+				// S3 returns 403 for tiles the tiler skipped (no data). Treat
+				// those as empty rather than failed, so neighbours' points near
+				// the edge still render into them.
+				filterUrls = referenceFilters.map(f =>
+					filterUrl({filterLayer: `p${f.layer}`, index, fileformat, path}));
+			return Promise.all([neighbours[4].promise, tilePoints(url, filterUrls)])
+					.then(([colorImg, binary]) => signal.aborted ? null : {
+				binary,
+				neighbours,
+				width: colorImg ? colorImg.width : tileSize,
+				height: colorImg ? colorImg.height : tileSize
 			});
 		},
 		minZoom: 0,
@@ -135,12 +311,26 @@ var tileLayer = ({fileformat, index, levels, name, referenceFilters, opacity, pa
 		// update algorithm doesn't see sublayer props.
 		limits: opacity, // XXX does this do anything?
 		renderSubLayers: props => {
-			var data = props.data;
+			if (!props.data) { return null; } // cancelled tile
+			var {binary, neighbours, width, height} = props.data;
 			var {x, y, z} = props.tile.index;
-			var modelMatrix = getM(1 / (1 << z),
-				[x * tileSize >> z, y * tileSize >> z]);
-			return scatterplotTile(
-				{data, id: `${z}-${y}-${x}`, modelMatrix, colorfn, highlight, referenceFilters, radius});
+			var id = `${z}-${y}-${x}`;
+			var tileScale = 1 / (1 << z);
+			var modelMatrix = getM(tileScale, [x * tileSize >> z, y * tileSize >> z]);
+			var scatter = minTexelPx => scatterplotTile({binary, id, modelMatrix, colorfn,
+				highlight, referenceFilters, radius, tileScale, minTexelPx});
+			var splat = maxTexelPx => splatTile({id, neighbours, width, height, tileSize,
+				colorfn, radius, z, modelMatrix, maxTexelPx});
+			var highlighted = maxTexelPx => highlight.length ? [scatterplotTile({
+				binary: highlightSubset(binary, highlight), id: `${id}-highlight`, modelMatrix,
+				colorfn, highlight: [], referenceFilters, radius: radius + 3, tileScale,
+				maxTexelPx})] : [];
+			// At the finest level, zoomed in past one texel per pixel, the splat
+			// draws isolated points as faint cell-sized squares; a scatterplot
+			// twin (which does its own highlighting) takes over there.
+			return !useSplat(radius, referenceFilters) ? scatter() :
+				z === levels - 1 ? [splat(1), ...highlighted(1), scatter(1)] :
+				[splat(Infinity), ...highlighted(Infinity)];
 		},
 		updateTriggers: {
 			renderSubLayers: [colorfn, referenceFilters, radius, highlight]
@@ -212,10 +402,25 @@ class TiledScatterplot extends PureComponent {
 	_views = new OrthographicView({far: -1, near: 1});
 	_pendingClickId = 0;
 
+	// Tiles of the current viewport, for splatHit.
+	_viewportTiles = [];
+	onViewportTiles = tiles => { this._viewportTiles = tiles; };
+	// The reference point under the cursor: deck's pick, or for the splat
+	// layers a lookup in the tiles. {px, py, code, tileIndex} or null.
+	pointHit = ev => {
+		var {radius, referenceFilters = [], imageState: {tileSize}} = this.props;
+		return ev.index >= 0 && ev.tile ?
+			Let((k = pointIndex(ev), {positions, codes} = ev.tile.content.binary) =>
+				({px: positions[2 * k], py: positions[2 * k + 1], code: codes[k],
+					tileIndex: ev.tile.index})) :
+			ev.index < 0 && useSplat(radius, referenceFilters) ?
+				splatHit(this._viewportTiles, tileSize, radius, ev) :
+			null;
+	};
 	onHover = debounce(60, ev => {
-		if (ev.index >= 0 && ev.tile) {
-			let [, , i] = ev.tile.layers[0].props.data[ev.index];
-			this.props.onTooltip(i);
+		var hit = this.pointHit(ev);
+		if (hit) {
+			this.props.onTooltip(hit.code);
 			this.props.onOverlayTooltip(undefined);
 		} else if (ev.index >= 0 && ev.layer?.id === 'scatterplot-overlay') {
 			const {overlay, overlayFilters} = this.props;
@@ -284,9 +489,10 @@ class TiledScatterplot extends PureComponent {
 		}));
 	};
 	onTooltipClick = async ev => {
-		if (ev.index >= 0 && ev.tile) {
+		var hit = this.pointHit(ev);
+		if (hit) {
 			var clickId = ++this._pendingClickId;
-			let [px, py, colorCode] = ev.tile.layers[0].props.data[ev.index];
+			let {px, py, code: colorCode, tileIndex} = hit;
 			this.props.onTooltipClick(colorCode); // freeze hover tooltip while loading
 			var {imageState} = this.props;
 			var {image_scalef: scale = 1, offset = [0, 0]} = imageState;
@@ -294,7 +500,7 @@ class TiledScatterplot extends PureComponent {
 			var s = scale / adj;
 			var [wx, wy] = ev.coordinate || [0, 0];
 			this.props.onSelectPoint({x: (wx - offset[0] / adj) / s, y: (wy - offset[1] / adj) / s});
-			var rows = await this._fetchAllPhenotypes(px, py, ev.tile.index);
+			var rows = await this._fetchAllPhenotypes(px, py, tileIndex);
 			if (clickId !== this._pendingClickId) { return; } // superseded by newer click
 			this.props.onDetailPanel(rows);
 		} else if (ev.index >= 0 && ev.layer?.id === 'scatterplot-overlay') {
@@ -352,6 +558,7 @@ class TiledScatterplot extends PureComponent {
 
 		return deckGL({
 			ref: this.props.onDeck,
+			useDevicePixels: true,
 			onViewStateChange: ({viewState}) => {
 				this.onViewState(viewState,
 					currentScale(levels, viewState.zoom, scale));
@@ -369,7 +576,8 @@ class TiledScatterplot extends PureComponent {
 					visible: true,
 					colorfn,
 					radius,
-					onTileData
+					onTileData,
+					onViewportTiles: this.onViewportTiles
 				}),
 				...(overlay ? [overlayLayer({data: overlay, visible: !hideOverlay,
 					overlayRadius, modelMatrix, overlayFilters, imageState,

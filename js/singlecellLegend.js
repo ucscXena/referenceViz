@@ -6,7 +6,7 @@ import styles from './singlecellLegend.module.css';
 var {item} = legendStyles;
 
 import {phenotypeScale} from './colorScales';
-import {Let, concat, conj, contains, getIn, memoize1, merge, uniq, without} from
+import {Let, conj, contains, getIn, memoize1, merge, without} from
 	'./underscore_ext.js';
 import * as gaEvents from './gaEvents';
 import cmpCodes from './cmpCodes';
@@ -47,26 +47,33 @@ var onCode = (state, onState, codes) => ev => {
 	}
 };
 
-var tilePoints = (viewBounds, tileSize) => viewBounds ?
-	({points, index: {x: tx, y: ty, z: tz}}) =>
-		Let(([minX, minY, maxX, maxY] = viewBounds,
-			scale = 1 << tz,
-			pxMin = minX * scale - tx * tileSize,
-			pxMax = maxX * scale - tx * tileSize,
-			pyMin = minY * scale - ty * tileSize,
-			pyMax = maxY * scale - ty * tileSize) =>
-			points.filter(([px, py]) =>
-				px >= pxMin && px <= pxMax && py >= pyMin && py <= pyMax)) :
-	({points}) => points;
+// Bounds of the view in a tile's pixel coordinates, or the whole tile.
+var tileBounds = (viewBounds, tileSize, {x: tx, y: ty, z: tz}) =>
+	!viewBounds ? [-Infinity, -Infinity, Infinity, Infinity] :
+	Let(([minX, minY, maxX, maxY] = viewBounds, scale = 1 << tz) =>
+		[minX * scale - tx * tileSize, minY * scale - ty * tileSize,
+			maxX * scale - tx * tileSize, maxY * scale - ty * tileSize]);
 
-var codesInView = memoize1((data = [], referenceFilters = [], viewBounds, tileSize) =>
-	Let((hiddenSets = referenceFilters.map(f => new Set(f.filtered)),
-		getPoints = tilePoints(viewBounds, tileSize),
-		visible = concat(...data.map(t => t.points ? getPoints(t) : t))
-			.filter(pt => hiddenSets.every((hs, i) => !hs.has(pt[3 + i]))),
-		counts = visible.reduce((acc, [, , c]) => (acc[c] = (acc[c] || 0) + 1, acc), {}),
-		total = visible.length) =>
-		({codes: uniq(visible.map(([, , c]) => c)), counts, total})));
+// Category counts of the points in view and not hidden by a reference filter.
+// tileData is [{binary: {length, positions, codes, filters}, index}], typed
+// arrays per tile, so this is one pass over the points.
+var codesInView = memoize1((data = [], referenceFilters = [], viewBounds, tileSize) => {
+	const hiddenSets = referenceFilters.map(f => new Set(f.filtered)),
+		counts = {};
+	let total = 0;
+	data.forEach(({binary: {length, positions, codes, filters}, index}) => {
+		const [x0, y0, x1, y1] = tileBounds(viewBounds, tileSize, index);
+		for (let i = 0; i < length; ++i) {
+			const px = positions[2 * i], py = positions[2 * i + 1];
+			if (px >= x0 && px <= x1 && py >= y0 && py <= y1 &&
+					hiddenSets.every((hs, f) => !hs.has(filters[f][i]))) {
+				counts[codes[i]] = (counts[codes[i]] || 0) + 1;
+				++total;
+			}
+		}
+	});
+	return {codes: Object.keys(counts).map(Number), counts, total};
+});
 
 var cmpFreq = counts => (a, b) => (counts[a] || 0) - (counts[b] || 0);
 
