@@ -9,18 +9,11 @@ import {TileLayer} from '@deck.gl/geo-layers';
 import {debounce} from './rx';
 import {get, getIn, Let, memoize1} from './underscore_ext.js';
 import '@luma.gl/debug';
-import upng from 'upng-js';
 import {phenotypeScale, categoryMore, categoryMoreRgb, sampleViridis, matchedRefCodes} from './colorScales';
 import {RGBToHex} from './color_helper.js';
-import SplatLayer, {texelPx} from './splatLayer';
+import SplatLayer, {texelPx, splatTextureBytes} from './splatLayer';
 
 var deckGL = el(DeckGL);
-
-var get8Value = ({data, width}) => (x, y) => data[x + y * width];
-var get16Value = ({data, width}) =>
-	(x, y) => Let((offset = (x + y * width) << 1) =>
-					(data[offset] << 8) + data[offset + 1]);
-
 
 // Tile decoding and point extraction run in a worker (see tileWorker.js).
 const tileWorker = new Worker(new URL('./tileWorker.js', import.meta.url));
@@ -37,12 +30,46 @@ var callWorker = msg => new Promise((resolve, reject) => {
 	tileWorker.postMessage({...msg, id});
 });
 
-// {width, height, values: Uint16Array}, or null if there's no such tile.
-var decodeTile = url => callWorker({op: 'decode', url});
+// The tile server redirects to this origin when it needs a login.
+const fetchOptions = {credentials: 'include', headers: {'X-Redirect-To': location.origin}};
 
-// A tile's points as typed arrays (positions in tile pixels, codes, and
-// filter codes, the latter two decremented so 0 is the first category).
-var tilePoints = (url, filterUrls) => callWorker({op: 'points', url, filterUrls});
+// {width, height, values: Uint16Array}, or null if there's no such tile.
+var decodeTile = url => callWorker({op: 'decode', url, fetchOptions});
+
+// A decoded tile's points as typed arrays (positions in tile pixels, codes,
+// and filter codes, the latter two decremented so 0 is the first category).
+// The tile is copied to the worker; filter tiles are fetched there.
+var tilePoints = (tile, filterUrls) => callWorker({op: 'points', tile, filterUrls, fetchOptions});
+
+var binaryBytes = ({positions, codes, filters}) =>
+	positions.byteLength + codes.byteLength + filters.reduce((n, f) => n + f.byteLength, 0);
+
+// LRU cache of decoded tiles, url -> {promise, done, img}, bounded by the
+// bytes of the decoded tiles. done and img are set when the promise settles,
+// so a layer can check synchronously what has arrived. Failures (e.g. no tile
+// past the edge of the data) settle to null. Evicting an entry only drops the
+// cache's reference: tiles that use it keep it.
+var imgBytes = ({img}) => img ? img.values.byteLength : 0;
+var decodedTileCache = maxBytes => Let((cache = new Map()) => {
+	var evict = () => {
+		var total = Array.from(cache.values()).reduce((n, e) => n + imgBytes(e), 0);
+		for (const [url, e] of cache) {
+			if (total <= maxBytes) { break; }
+			if (e.done) {
+				cache.delete(url);
+				total -= imgBytes(e);
+			}
+		}
+	};
+	var newEntry = url => Let((entry = {done: false, img: null}) =>
+		Object.assign(entry, {
+			promise: decodeTile(url).catch(() => null)
+				.then(img => (Object.assign(entry, {done: true, img}), evict(), img))
+		}));
+	return url => Let((hit = cache.get(url)) =>
+		hit ? (cache.delete(url), cache.set(url, hit), hit) :
+		Let((entry = newEntry(url)) => (cache.set(url, entry), entry)));
+});
 
 // One cached value per key object, recomputed when any dep changes (===).
 var cacheBy = fn => Let((cache = new WeakMap()) => (key, ...deps) =>
@@ -214,38 +241,22 @@ const SPLAT_MAX_RADIUS = 1.5;
 var useSplat = (radius, referenceFilters) =>
 	SPLAT && radius < SPLAT_MAX_RADIUS && !referenceFilters.length;
 
-// Decoded color tiles, shared between a tile and the aprons of its neighbours.
-// LRU via Map insertion order. An entry is {promise, done, img}; done and img
-// are set when it settles, so a layer can check synchronously what has
-// arrived. Failures (e.g. no tile past the edge of the data) settle to null.
-const APRON_CACHE_MAX = 100;
-const apronCache = new Map();
-var newEntry = url => Let((entry = {done: false, img: null}) =>
-	Object.assign(entry, {
-		promise: decodeTile(url).catch(() => null)
-			.then(img => Object.assign(entry, {done: true, img}).img)
-	}));
-var cachedImg = url =>
-	Let((hit = apronCache.get(url)) =>
-		hit ? (apronCache.delete(url), apronCache.set(url, hit), hit) :
-		Let((entry = newEntry(url)) => {
-			if (apronCache.size >= APRON_CACHE_MAX) {
-				apronCache.delete(apronCache.keys().next().value);
-			}
-			apronCache.set(url, entry);
-			return entry;
-		}));
+// Decoded color tiles, shared between a tile and the aprons of its
+// neighbours. A viewport of the finest level needs its tiles and their
+// neighbours: a few dozen 1024 px tiles at 2 MB.
+const colorTiles = decodedTileCache(64 << 20);
 
 // 3x3 neighbourhood, row-major, centre at index 4.
 var neighbourOffsets = [-1, 0, 1].flatMap(dy => [-1, 0, 1].map(dx => [dx, dy]));
 
-var splatTile = ({id, neighbours, width, height, tileSize, colorfn, radius, z,
+var splatTile = ({id, neighbours, width, height, tileSize, colorfn, valueCount, radius, z,
 		modelMatrix, maxTexelPx}) =>
 	new SplatLayer({
 		id: `splat-${id}`,
 		neighbours,
 		tileSize,
 		colorfn,
+		valueCount,
 		bounds: [0, height, width, 0],
 		modelMatrix,
 		radius,
@@ -255,24 +266,17 @@ var splatTile = ({id, neighbours, width, height, tileSize, colorfn, radius, z,
 	});
 
 var tileLayer = ({fileformat, index, levels, name, referenceFilters, opacity, path,
-	highlight, colorfn, size, tileSize, visible, radius,
+	highlight, colorfn, valueCount, size, tileSize, visible, radius,
 	onTileData, onViewportTiles}) =>
 	new TileLayer({
 		id: `tile-layer-${index}-${referenceFilters.map(f => f.layer).join('-') || name}`,
 		data: `${path}/${name}-{z}-{y}-{x}.${fileformat}`,
-		loadOptions: {
-			fetch: {
-				credentials: 'include',
-				headers: {
-					'X-Redirect-To': location.origin
-				}
-			}
-		},
 		onViewportLoad: tiles => {
 			onViewportTiles(tiles);
 			onTileData(tiles
 				.filter(t => t.content)
-				.map(t => ({binary: t.content.binary, index: t.index})));
+				.map(t => ({binary: t.content.binary, index: t.index,
+					filterLayers: referenceFilters.map(f => f.layer)})));
 		},
 		getTileData: ({url, signal, index}) => {
 			var {x, y, z} = index,
@@ -281,22 +285,26 @@ var tileLayer = ({fileformat, index, levels, name, referenceFilters, opacity, pa
 				// centre is awaited here; the splat layer fills in the rest of
 				// the apron as they arrive.
 				neighbours = neighbourOffsets.map(([dx, dy]) =>
-					dx === 0 && dy === 0 ? cachedImg(url) :
+					dx === 0 && dy === 0 ? colorTiles(url) :
 					x + dx < 0 || y + dy < 0 ? null :
-					cachedImg(filterUrl({filterLayer: name, fileformat, path,
+					colorTiles(filterUrl({filterLayer: name, fileformat, path,
 						index: {x: x + dx, y: y + dy, z}}))),
 				// S3 returns 403 for tiles the tiler skipped (no data). Treat
 				// those as empty rather than failed, so neighbours' points near
 				// the edge still render into them.
 				filterUrls = referenceFilters.map(f =>
 					filterUrl({filterLayer: `p${f.layer}`, index, fileformat, path}));
-			return Promise.all([neighbours[4].promise, tilePoints(url, filterUrls)])
-					.then(([colorImg, binary]) => signal.aborted ? null : {
-				binary,
-				neighbours,
-				width: colorImg ? colorImg.width : tileSize,
-				height: colorImg ? colorImg.height : tileSize
-			});
+			return neighbours[4].promise.then(colorImg => signal.aborted ? null :
+				tilePoints(colorImg, filterUrls).then(binary => signal.aborted ? null : {
+					binary,
+					neighbours,
+					width: colorImg ? colorImg.width : tileSize,
+					height: colorImg ? colorImg.height : tileSize,
+					// For deck's tile cache limit. Neighbours are mostly other
+					// cached tiles, so only the tile's own image is counted.
+					byteLength: binaryBytes(binary) + (colorImg ? colorImg.values.byteLength : 0) +
+						splatTextureBytes(tileSize)
+				}));
 		},
 		minZoom: 0,
 		maxZoom: levels - 1,
@@ -306,6 +314,9 @@ var tileLayer = ({fileformat, index, levels, name, referenceFilters, opacity, pa
 		opacity: 1.0,
 		zoomOffset: 0,
 		refinementStrategy: 'no-overlap',
+		// Deck's default keeps 5x the visible tiles, which grows with the
+		// window and screen density.
+		maxCacheByteSize: 128 << 20,
 		visible,
 		// Have to include 'opacity' in props to force an update, because the
 		// update algorithm doesn't see sublayer props.
@@ -320,7 +331,7 @@ var tileLayer = ({fileformat, index, levels, name, referenceFilters, opacity, pa
 			var scatter = minTexelPx => scatterplotTile({binary, id, modelMatrix, colorfn,
 				highlight, referenceFilters, radius, tileScale, minTexelPx});
 			var splat = maxTexelPx => splatTile({id, neighbours, width, height, tileSize,
-				colorfn, radius, z, modelMatrix, maxTexelPx});
+				colorfn, valueCount, radius, z, modelMatrix, maxTexelPx});
 			var highlighted = maxTexelPx => highlight.length ? [scatterplotTile({
 				binary: highlightSubset(binary, highlight), id: `${id}-highlight`, modelMatrix,
 				colorfn, highlight: [], referenceFilters, radius: radius + 3, tileScale,
@@ -333,7 +344,7 @@ var tileLayer = ({fileformat, index, levels, name, referenceFilters, opacity, pa
 				[splat(Infinity), ...highlighted(Infinity)];
 		},
 		updateTriggers: {
-			renderSubLayers: [colorfn, referenceFilters, radius, highlight]
+			renderSubLayers: [colorfn, valueCount, referenceFilters, radius, highlight]
 		}
 	});
 
@@ -389,11 +400,9 @@ var overlayLayer = ({data, modelMatrix, overlayRadius, visible, overlayFilters =
 		extensions: [new DataFilterExtension({filterSize: 3})],
 	});
 
-// Tile PNG cache shared across component instances: URL → Promise<upng.Image>
-// LRU eviction via Map insertion order: hit → delete+reinsert (moves to end);
-// miss → evict first entry when full, then insert.
-const TILE_CACHE_MAX = 500;
-const tileCache = new Map();
+// Decoded tiles of all phenotypes, for the click tooltip, which reads one
+// pixel of each.
+const phenotypeTiles = decodedTileCache(32 << 20);
 
 class TiledScatterplot extends PureComponent {
 	static displayName = 'TiledScatterplot';
@@ -457,32 +466,15 @@ class TiledScatterplot extends PureComponent {
 			this.props.onOverlayTooltip(undefined);
 		}
 	});
-	_fetchTile = (phenotypeIndex, tileIndex) => {
+	_fetchTile = (phenotypeIndex, {x, y, z}) => {
 		var {image, imageState: {fileformat = 'png'}} = this.props;
-		var {x, y, z} = tileIndex;
-		var url = `${image}/p${phenotypeIndex}-${z}-${y}-${x}.${fileformat}`;
-		if (tileCache.has(url)) {
-			var hit = tileCache.get(url);
-			tileCache.delete(url);
-			tileCache.set(url, hit); // move to end (most recently used)
-			return hit;
-		}
-		if (tileCache.size >= TILE_CACHE_MAX) {
-			tileCache.delete(tileCache.keys().next().value); // evict LRU
-		}
-		var promise = fetch(url, {credentials: 'include', headers: {'X-Redirect-To': location.origin}})
-			.then(r => r.blob())
-			.then(b => b.arrayBuffer())
-			.then(b => upng.decode(b));
-		tileCache.set(url, promise);
-		return promise;
+		return phenotypeTiles(`${image}/p${phenotypeIndex}-${z}-${y}-${x}.${fileformat}`).promise;
 	};
 	_fetchAllPhenotypes = async (px, py, tileIndex) => {
 		var {imageState: {phenotypes = []}} = this.props;
 		return Promise.all(phenotypes.map(async (phenotype, i) => {
 			var img = await this._fetchTile(i, tileIndex);
-			var fn = img.depth > 8 ? get16Value(img) : get8Value(img);
-			var pixelValue = fn(px, py);
+			var pixelValue = img ? img.values[px + py * img.width] : 0;
 			var cats = phenotype.int_to_category || [];
 			var value = pixelValue === 0 ? '—' : (cats[pixelValue] ?? String(pixelValue));
 			return {key: phenotype.name, value};
@@ -575,6 +567,8 @@ class TiledScatterplot extends PureComponent {
 					tileSize: imageState.tileSize,
 					visible: true,
 					colorfn,
+					// Pixel values index int_to_category; 0 is no data.
+					valueCount: (phenotype.int_to_category || []).length,
 					radius,
 					onTileData,
 					onViewportTiles: this.onViewportTiles

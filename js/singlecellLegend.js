@@ -55,18 +55,23 @@ var tileBounds = (viewBounds, tileSize, {x: tx, y: ty, z: tz}) =>
 			maxX * scale - tx * tileSize, maxY * scale - ty * tileSize]);
 
 // Category counts of the points in view and not hidden by a reference filter.
-// tileData is [{binary: {length, positions, codes, filters}, index}], typed
-// arrays per tile, so this is one pass over the points.
+// tileData is [{binary: {length, positions, codes, filters}, index,
+// filterLayers}], typed arrays per tile, so this is one pass over the points.
+// filterLayers are the reference filter layers the tile was loaded with, one
+// per entry of filters. Tiles from before a filter was added lack it until
+// their replacements load, and are counted unfiltered by it meanwhile.
 var codesInView = memoize1((data = [], referenceFilters = [], viewBounds, tileSize) => {
-	const hiddenSets = referenceFilters.map(f => new Set(f.filtered)),
+	const hiddenByLayer = new Map(referenceFilters.map(f => [f.layer, new Set(f.filtered)])),
 		counts = {};
 	let total = 0;
-	data.forEach(({binary: {length, positions, codes, filters}, index}) => {
-		const [x0, y0, x1, y1] = tileBounds(viewBounds, tileSize, index);
+	data.forEach(({binary: {length, positions, codes, filters}, index, filterLayers = []}) => {
+		const [x0, y0, x1, y1] = tileBounds(viewBounds, tileSize, index),
+			active = filterLayers.map((l, f) => [hiddenByLayer.get(l), filters[f]])
+				.filter(([hidden]) => hidden);
 		for (let i = 0; i < length; ++i) {
 			const px = positions[2 * i], py = positions[2 * i + 1];
 			if (px >= x0 && px <= x1 && py >= y0 && py <= y1 &&
-					hiddenSets.every((hs, f) => !hs.has(filters[f][i]))) {
+					active.every(([hidden, fv]) => !hidden.has(fv[i]))) {
 				counts[codes[i]] = (counts[codes[i]] || 0) + 1;
 				++total;
 			}

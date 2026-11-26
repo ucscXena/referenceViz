@@ -1,21 +1,19 @@
 // Tile decoding off the main thread.
 //
 // Requests are {id, op, ...}; replies are {id, result} or {id, error}.
-//   decode {url}: {width, height, values: Uint16Array} pixel values, row-major,
-//     0 = no data; or null if the tile doesn't exist (S3 returns 403 for tiles
-//     the tiler skipped).
-//   points {url, filterUrls}: the tile's points as typed arrays, keeping only
+//   decode {url, fetchOptions}: {width, height, values: Uint16Array} pixel
+//     values, row-major, 0 = no data; or null if the tile doesn't exist (S3
+//     returns 403 for tiles the tiler skipped).
+//   points {tile, filterUrls, fetchOptions}: the points of a decoded tile
+//     ({width, height, values} as from decode, or null for none), keeping only
 //     points with data in every filter tile:
 //     {length, positions: Float32Array [x, y, ...] in tile pixels,
 //      codes: Uint32Array (value - 1), filters: [Uint32Array (value - 1)]}
 //
-// Decoded tiles are cached, so a tile's own load, its points, and its
-// neighbours' aprons share one fetch and decode.
+// The worker keeps nothing: results are transferred, so the main thread is the
+// only holder of decoded tiles, and caches them (see tiledScatterplot.js).
 
 import upng from 'upng-js';
-
-const CACHE_MAX = 64;
-const cache = new Map(); // url -> Promise<{width, height, values} | null>, LRU
 
 // Pixel values of a grayscale PNG, 8 or 16 bit (big-endian).
 var pngValues = ({width, height, depth, data}) => {
@@ -28,26 +26,11 @@ var pngValues = ({width, height, depth, data}) => {
 	return {width, height, values};
 };
 
-var fetchDecode = url =>
-	fetch(url)
+var decode = (url, fetchOptions) =>
+	fetch(url, fetchOptions)
 		.then(r => r.ok ? r.arrayBuffer() : null)
 		.then(b => b && pngValues(upng.decode(b)))
 		.catch(() => null);
-
-function decode(url) {
-	var hit = cache.get(url);
-	if (hit) {
-		cache.delete(url);
-		cache.set(url, hit);
-		return hit;
-	}
-	if (cache.size >= CACHE_MAX) {
-		cache.delete(cache.keys().next().value);
-	}
-	var p = fetchDecode(url);
-	cache.set(url, p);
-	return p;
-}
 
 var emptyPoints = nFilters => ({
 	length: 0,
@@ -77,25 +60,24 @@ function extractPoints(tile, filterTiles) {
 	return {length: count, positions, codes, filters};
 }
 
-async function points({url, filterUrls}) {
-	const [tile, ...filterTiles] = await Promise.all([url, ...filterUrls].map(decode));
+async function points({tile, filterUrls, fetchOptions}) {
+	if (!tile) { return emptyPoints(filterUrls.length); }
+	const filterTiles = await Promise.all(filterUrls.map(url => decode(url, fetchOptions)));
 	if (filterTiles.some(f => !f)) {
-		throw new Error(`Failed to load filter tile for ${url}`);
+		throw new Error('Failed to load filter tile');
 	}
-	return tile ? extractPoints(tile, filterTiles) : emptyPoints(filterUrls.length);
+	return extractPoints(tile, filterTiles);
 }
 
-var transferables = ({positions, codes, filters}) =>
-	[positions.buffer, codes.buffer, ...filters.map(f => f.buffer)];
-
 const ops = {
-	// Copied, not transferred: the cache keeps its own.
-	decode: ({url}) => decode(url).then(result => ({result})),
-	points: msg => points(msg).then(result => ({result, transfer: transferables(result)}))
+	decode: ({url, fetchOptions}) => decode(url, fetchOptions)
+		.then(result => ({result, transfer: result ? [result.values.buffer] : []})),
+	points: msg => points(msg).then(result => ({result,
+		transfer: [result.positions.buffer, result.codes.buffer, ...result.filters.map(f => f.buffer)]}))
 };
 
 self.onmessage = ({data: {id, op, ...msg}}) => {
 	ops[op](msg).then(
-		({result, transfer = []}) => self.postMessage({id, result}, transfer),
+		({result, transfer}) => self.postMessage({id, result}, transfer),
 		error => self.postMessage({id, error: String(error && error.message || error)}));
 };

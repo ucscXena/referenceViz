@@ -11,10 +11,13 @@
 // construction. Coverage sums linearly and is clamped to 1. Colour is the
 // coverage-weighted mean of the contributing data pixels' colours.
 //
-// The texture holds the tile plus a MARGIN-texel apron from neighbouring
+// The texture holds the tile's pixel values (category codes, 16 bit, split
+// over luminance and alpha bytes) plus a MARGIN-texel apron from neighbouring
 // tiles, so contributions across tile edges are included and there are no
-// seams. The tile draws as soon as its own data is in; each neighbour's strip
-// of the apron fills in when that neighbour arrives.
+// seams. Colours are looked up in a palette texture, so recolouring uploads
+// only the palette. The tile draws as soon as its own data is in; each
+// neighbour's strip of the apron is uploaded when that neighbour arrives.
+// Nothing is kept on the CPU beyond the decoded tiles themselves.
 
 import {BitmapLayer} from '@deck.gl/layers';
 import {Texture2D} from '@luma.gl/webgl';
@@ -25,6 +28,11 @@ export const MARGIN = 4;
 // Largest radius, in texels, whose kernel fits in the MARGIN window: the
 // kernel reaches radius + box * sqrt(2) / 2.
 const MAX_RADIUS = MARGIN - 0.71;
+// Palette texture width; values v are at (v % W, floor(v / W)).
+const PALETTE_WIDTH = 256;
+
+// GPU bytes of a tile's code texture.
+export var splatTextureBytes = tileSize => 2 * (tileSize + 2 * MARGIN) ** 2;
 
 const vs = `\
 #define SHADER_NAME splat-layer-vertex-shader
@@ -58,8 +66,10 @@ const fs = `\
 precision highp float;
 #endif
 
-uniform sampler2D splatTexture;
-uniform vec2 texSize;  // texture size in texels, apron included
+uniform sampler2D codeTexture; // pixel values: low byte in L, high byte in A
+uniform sampler2D palette;     // rgb by pixel value; value 0 is no data
+uniform vec2 paletteSize;
+uniform vec2 texSize;  // code texture size in texels, apron included
 uniform float margin;  // apron width in texels
 uniform float radius;  // disc radius in texels
 uniform float box;     // cell (jitter box) width in texels
@@ -69,6 +79,7 @@ varying vec2 vPos;
 
 const int MAXW = ${MARGIN};
 const int NS = 4;
+const float PW = ${PALETTE_WIDTH}.0;
 
 // Area of (disc of 'radius' centred at d) intersected with (square of side
 // 'box' centred at the origin), divided by box^2. Exact in y; midpoint rule
@@ -88,6 +99,16 @@ float coverage(vec2 d) {
 	return a * w / (box * box);
 }
 
+float pixelValue(vec2 c) {
+	vec4 t = texture2D(codeTexture, (c + margin) / texSize);
+	return floor(t.r * 255.0 + 0.5) + 256.0 * floor(t.a * 255.0 + 0.5);
+}
+
+vec3 colorOf(float v) {
+	vec2 p = vec2(mod(v, PW), floor(v / PW));
+	return texture2D(palette, (p + 0.5) / paletteSize).rgb;
+}
+
 void main(void) {
 	float reach = ceil(radius + 0.7072 * box);
 	vec2 base = floor(vPos);
@@ -98,11 +119,12 @@ void main(void) {
 			vec2 o = vec2(float(i), float(j));
 			if (abs(o.x) > reach || abs(o.y) > reach) { continue; }
 			vec2 c = base + o + 0.5;
-			vec4 t = texture2D(splatTexture, (c + margin) / texSize);
-			if (t.a == 0.0) { continue; }
+			float v = pixelValue(c);
+			if (v == 0.0) { continue; }
 			float k = coverage(vPos - c);
+			if (k <= 0.0) { continue; }
 			sumK += k;
-			sumC += k * t.rgb;
+			sumC += k * colorOf(v);
 		}
 	}
 	if (sumK <= 0.0) { discard; }
@@ -111,19 +133,15 @@ void main(void) {
 }
 `;
 
-const textureOpts = ({data, width, height}) => ({
-	data, width, height,
-	format: GL.RGBA,
-	type: GL.UNSIGNED_BYTE,
-	mipmaps: false,
-	parameters: {
-		[GL.TEXTURE_MIN_FILTER]: GL.NEAREST,
-		[GL.TEXTURE_MAG_FILTER]: GL.NEAREST,
-		[GL.TEXTURE_WRAP_S]: GL.CLAMP_TO_EDGE,
-		[GL.TEXTURE_WRAP_T]: GL.CLAMP_TO_EDGE
-	},
-	pixelStore: {[GL.UNPACK_FLIP_Y_WEBGL]: false}
-});
+const nearest = {
+	[GL.TEXTURE_MIN_FILTER]: GL.NEAREST,
+	[GL.TEXTURE_MAG_FILTER]: GL.NEAREST,
+	[GL.TEXTURE_WRAP_S]: GL.CLAMP_TO_EDGE,
+	[GL.TEXTURE_WRAP_T]: GL.CLAMP_TO_EDGE
+};
+
+// Byte rows of any width, unflipped.
+const unpack = {[GL.UNPACK_ALIGNMENT]: 1, [GL.UNPACK_FLIP_Y_WEBGL]: false};
 
 // CSS px per texel, for a layer whose model matrix scales texels by tileScale.
 export var texelPx = (viewport, tileScale) =>
@@ -140,68 +158,54 @@ var region = (k, tileSize) => {
 	return {tx, ty, xs: regionRange(tx, tileSize), ys: regionRange(ty, tileSize)};
 };
 
-// Copy neighbour k's color codes ({width, height, values}, as decoded by the
-// tile worker) into its region of the apron, a row at a time.
-function fillRegion({codes, size}, tileSize, k, img) {
-	if (!img) { return; }
+var bytes = a => new Uint8Array(a.buffer, a.byteOffset, a.byteLength);
+
+// The part of neighbour k's pixel values ({width, height, values}, as decoded
+// by the tile worker) that falls in its region of the apron, as a sub-image
+// {x, y, width, height, data} of the code texture, or null if none does.
+// Whole rows are a view on the tile; a strip is copied (it's small).
+function regionImage(tileSize, k, img) {
+	if (!img) { return null; }
 	const {tx, ty, xs: [x0, x1], ys: [y0, y1]} = region(k, tileSize),
 		{width, height, values} = img,
 		px0 = x0 - MARGIN - tx * tileSize,
-		px1 = Math.min(width, x1 - MARGIN - tx * tileSize);
-	for (let Y = y0; Y < y1; ++Y) {
-		const py = Y - MARGIN - ty * tileSize;
-		if (py < height && px1 > px0) {
-			codes.set(values.subarray(px0 + py * width, px1 + py * width), x0 + Y * size);
-		}
+		py0 = y0 - MARGIN - ty * tileSize,
+		w = Math.min(width, px0 + x1 - x0) - px0,
+		h = Math.min(height, py0 + y1 - y0) - py0;
+	if (w <= 0 || h <= 0) { return null; }
+	if (w === width) {
+		return {x: x0, y: y0, width: w, height: h,
+			data: bytes(values.subarray(py0 * width, (py0 + h) * width))};
 	}
+	const strip = new Uint16Array(w * h);
+	for (let r = 0; r < h; ++r) {
+		strip.set(values.subarray(px0 + (py0 + r) * width, px0 + w + (py0 + r) * width), r * w);
+	}
+	return {x: x0, y: y0, width: w, height: h, data: bytes(strip)};
 }
 
-// Color region k of the apron. Code 0 is "no data".
-function colorRegion({codes, rgba, size}, tileSize, k, rgbOf) {
-	const {xs: [x0, x1], ys: [y0, y1]} = region(k, tileSize);
-	for (let Y = y0; Y < y1; ++Y) {
-		for (let X = x0; X < x1; ++X) {
-			const i = X + Y * size, c = codes[i];
-			if (c) {
-				const [r, g, b] = rgbOf(c);
-				rgba[4 * i] = r; rgba[4 * i + 1] = g; rgba[4 * i + 2] = b; rgba[4 * i + 3] = 255;
-			} else {
-				rgba[4 * i + 3] = 0;
+// RGBA by pixel value, PALETTE_WIDTH wide. Value v is code v - 1; value 0 is
+// no data. Cached per color scale, so tiles share it.
+const paletteCache = new WeakMap();
+var paletteImage = (colorfn, valueCount) =>
+	Let((hit = paletteCache.get(colorfn)) => hit && hit.valueCount === valueCount ? hit.image :
+		Let((width = PALETTE_WIDTH, height = Math.max(1, Math.ceil(valueCount / width)),
+				data = new Uint8Array(4 * width * height)) => {
+			for (let v = 1; v < valueCount; ++v) {
+				data.set([...colorfn.rgb(v - 1), 255], 4 * v);
 			}
-		}
-	}
-}
-
-// Apron state per tile, keyed on the tile's neighbours array, so that a layer
-// recreated for the same tile (e.g. after the radius slider crosses to the
-// scatterplot and back) reuses the filled and colored data, and only has to
-// upload it. Filled in as neighbours arrive (see _updateTexture).
-const apronCache = new WeakMap();
-var getApron = (neighbours, tileSize, layerManager) =>
-	apronCache.get(neighbours) || Let((size = tileSize + 2 * MARGIN,
-		apron = {
-			size,
-			codes: new Uint16Array(size * size),
-			rgba: new Uint8Array(size * size * 4),
-			filled: neighbours.map(e => !e),
-			colorfn: null
-		}) => {
-		apronCache.set(neighbours, apron);
-		// Draw picks up neighbours as they arrive.
-		neighbours.forEach(e => e && !e.done &&
-			e.promise.then(() => layerManager.setNeedsRedraw('splat apron')));
-		return apron;
-	});
-
-var memoRgb = colorfn => Let((cache = new Map()) => c =>
-	cache.get(c) || Let((rgb = colorfn.rgb(c - 1)) => (cache.set(c, rgb), rgb)));
+			var image = {width, height, data};
+			paletteCache.set(colorfn, {valueCount, image});
+			return image;
+		}));
 
 // Props, beyond BitmapLayer's bounds and modelMatrix:
 //   neighbours: 3x3 neighbourhood (row-major, centre 4) of entries
 //     {promise, done, img} for decoded color tiles, or null where none exists.
-//     Each neighbour's apron strip fills in when it arrives.
+//     Each neighbour's apron strip is uploaded when it arrives.
 //   tileSize: nominal tile size in texels
 //   colorfn: color scale; .rgb(code) gives [r, g, b]
+//   valueCount: number of pixel values (codes + 1, for no data)
 //   radius: disc radius in CSS px
 //   tileScale: world units per texel
 //   maxTexelPx: skip drawing when a texel is larger than this many CSS px
@@ -211,6 +215,7 @@ export default class SplatLayer extends BitmapLayer {
 		neighbours: {type: 'object', value: null, compare: false},
 		tileSize: {type: 'number', value: 256},
 		colorfn: {type: 'function', value: null, compare: false},
+		valueCount: {type: 'number', value: 1},
 		radius: {type: 'number', value: 0.5},
 		tileScale: {type: 'number', value: 1},
 		maxTexelPx: {type: 'number', value: Infinity}
@@ -224,55 +229,67 @@ export default class SplatLayer extends BitmapLayer {
 		super.updateState(params);
 		var {props, oldProps} = params;
 		if (props.neighbours !== oldProps.neighbours) {
-			this.state.texture?.delete();
-			this.setState({texture: null,
-				apron: getApron(props.neighbours, props.tileSize, this.context.layerManager)});
+			this.state.codeTexture?.delete();
+			this.setState({codeTexture: null, uploaded: props.neighbours.map(e => !e)});
+			// Draw uploads neighbours as they arrive.
+			var {layerManager} = this.context;
+			props.neighbours.forEach(e => e && !e.done &&
+				e.promise.then(() => layerManager.setNeedsRedraw('splat apron')));
 		}
 	}
 
 	finalizeState(context) {
 		super.finalizeState(context);
-		this.state.texture?.delete();
+		this.state.codeTexture?.delete();
+		this.state.palette?.delete();
 	}
 
-	// Fill and color any newly arrived neighbours, recolor everything if the
-	// color scale changed, and upload if anything changed or this layer has no
-	// texture yet.
-	_updateTexture() {
-		var {apron, texture} = this.state,
-			{neighbours, tileSize, colorfn} = this.props,
-			arrived = neighbours.map((e, k) => !apron.filled[k] && e.done ? k : -1)
-				.filter(k => k >= 0);
-		arrived.forEach(k => { fillRegion(apron, tileSize, k, neighbours[k].img); apron.filled[k] = true; });
-		var recolor = colorfn !== apron.colorfn ? [0, 1, 2, 3, 4, 5, 6, 7, 8] : arrived;
-		if (recolor.length) {
-			var rgbOf = memoRgb(colorfn);
-			recolor.forEach(k => colorRegion(apron, tileSize, k, rgbOf));
-			apron.colorfn = colorfn;
-		}
-		if (recolor.length || !texture) {
-			var pixels = {data: apron.rgba, width: apron.size, height: apron.size};
-			if (texture) {
-				texture.setImageData({...pixels,
-					parameters: {[GL.UNPACK_FLIP_Y_WEBGL]: false}});
-			} else {
-				texture = new Texture2D(this.context.gl, textureOpts(pixels));
-				this.setState({texture});
-			}
+	// Upload any newly arrived neighbours, creating the texture (zeroed: no
+	// data) on first draw. Textures are made lazily so cached tiles that are
+	// never drawn take no GPU memory.
+	_updateCodes() {
+		var {codeTexture, uploaded} = this.state,
+			{neighbours, tileSize} = this.props,
+			size = tileSize + 2 * MARGIN,
+			texture = codeTexture || new Texture2D(this.context.gl, {
+				width: size, height: size, data: null,
+				format: GL.LUMINANCE_ALPHA, dataFormat: GL.LUMINANCE_ALPHA,
+				type: GL.UNSIGNED_BYTE, mipmaps: false, parameters: nearest}),
+			arrived = neighbours.map((e, k) => !uploaded[k] && e.done);
+		arrived.forEach((a, k) => Let((sub = a && regionImage(tileSize, k, neighbours[k].img)) =>
+			sub && texture.setSubImageData({...sub, parameters: unpack})));
+		if (!codeTexture || arrived.some(a => a)) {
+			this.setState({codeTexture: texture, uploaded: uploaded.map((u, k) => u || arrived[k])});
 		}
 		return texture;
 	}
 
+	_updatePalette() {
+		var {palette, paletteFor} = this.state,
+			{colorfn, valueCount} = this.props,
+			image = paletteImage(colorfn, valueCount);
+		if (paletteFor === image) { return palette; }
+		var texture = palette && palette.width === image.width && palette.height === image.height ?
+			(palette.setImageData({...image, parameters: unpack}), palette) :
+			(palette?.delete(), new Texture2D(this.context.gl, {...image,
+				format: GL.RGBA, type: GL.UNSIGNED_BYTE, mipmaps: false, parameters: nearest}));
+		this.setState({palette: texture, paletteFor: image});
+		return texture;
+	}
+
 	draw({uniforms}) {
-		var {model, apron} = this.state,
-			{radius, tileScale, maxTexelPx} = this.props,
+		var {model} = this.state,
+			{radius, tileScale, maxTexelPx, tileSize} = this.props,
 			s = texelPx(this.context.viewport, tileScale);
-		if (!model || !apron || s > maxTexelPx) { return; }
-		var texture = this._updateTexture();
-		if (!texture) { return; }
+		if (!model || !this.state.uploaded || s > maxTexelPx) { return; }
+		var codeTexture = this._updateCodes(),
+			palette = this._updatePalette(),
+			size = tileSize + 2 * MARGIN;
 		model.setUniforms(uniforms).setUniforms({
-			splatTexture: texture,
-			texSize: [apron.size, apron.size],
+			codeTexture,
+			palette,
+			paletteSize: [palette.width, palette.height],
+			texSize: [size, size],
 			margin: MARGIN,
 			radius: Math.min(MAX_RADIUS, radius / s),
 			// Always one cell. A narrower box (tried: one screen px when cells
