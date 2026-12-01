@@ -181,8 +181,12 @@
 .ref-details-key { color: var(--color-text-muted); }
 
 /* ── Charts ───────────────────────────────────────────── */
+/* Pixels, not a token: the chart's geometry is in pixels, and Plot shortens the
+   category labels on the assumption that they are 13px (lineWidth in
+   reference-charts.js). A rem size grows with the browser's font-size setting
+   and the labels overflow the label column. */
 .ref-chart {
-  font-size: var(--font-size-250);
+  font-size: 13px;
   line-height: 16px;
 }
 .ref-chart svg g.x-axis text:nth-of-type(1) { text-anchor: start; }

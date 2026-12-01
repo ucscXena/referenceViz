@@ -80,7 +80,7 @@
         Plot.barX(visible, {className: 'x-bar', fill: BAR_COLOR, rx1: 0, rx2: 4, x: 'count', y: 'label'}),
         Plot.text(visible, {
           className: 'text-category-label', dx: -TEXT_PADDING, dy: -2, fill: INK, lineHeight: 0.8125,
-          lineWidth: (MARGIN_LEFT - TEXT_PADDING) / 13, text: label, textAnchor: 'end',
+          lineWidth: (MARGIN_LEFT - TEXT_PADDING) / 13 /* ems; .ref-chart text is 13px */, text: label, textAnchor: 'end',
           textOverflow: 'ellipsis', title: label, x: 0, y: 'label',
         }),
         Plot.text(visible, {
