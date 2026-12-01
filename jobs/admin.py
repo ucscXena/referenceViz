@@ -120,20 +120,18 @@ class ProjectionInline(admin.TabularInline):
 
 
 
-@admin.action(description='Retry UCE pipeline')
+@admin.action(description='Retry failed UCE embeddings')
 def retry_uce_action(modeladmin, request, queryset):
     retried = 0
     skipped = 0
-    for job in queryset:
-        errored = list(job.embeddings.filter(status='error'))
-        if not errored or not job.s3_input_key:
+    for embedding in queryset.select_related('job'):
+        if embedding.status != 'error' or not embedding.job.s3_input_key:
             skipped += 1
             continue
-        for embedding in errored:
-            embedding.reset_for_retry()
-            run_analysis.delay(str(embedding.id))
+        embedding.reset_for_retry()
+        run_analysis.delay(str(embedding.id))
         retried += 1
-    modeladmin.message_user(request, f'Retried {retried} job(s); skipped {skipped} (no failed embedding or no upload).')
+    modeladmin.message_user(request, f'Retried {retried} embedding(s); skipped {skipped} (not failed, or no upload).')
 
 
 @admin.register(Job)
@@ -144,7 +142,6 @@ class JobAdmin(admin.ModelAdmin):
     ordering = ('-created_at',)
     readonly_fields = ('id', 'batch_job_links', 'created_at', 'updated_at', 'system_prompt_link')
     inlines = [UCEEmbeddingInline, ProjectionInline]
-    actions = [retry_uce_action]
     change_list_template = 'admin/jobs/job/change_list.html'
 
     def get_urls(self):
@@ -427,6 +424,7 @@ class UCEEmbeddingAdmin(admin.ModelAdmin):
     list_filter = ('status', 'uce_model')
     search_fields = ('job__original_filename', '=job__user__username')
     ordering = ('-created_at',)
+    actions = [retry_uce_action]
     readonly_fields = ('id', 'job', 'uce_model', 'batch_job_id',
                        'batch_job_link', 'uce_download_link', 'created_at', 'updated_at')
     fieldsets = (
