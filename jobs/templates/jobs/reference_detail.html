@@ -67,9 +67,25 @@
       <section class="ref-publication"><span class="ref-markdown">No publications found.</span></section>
       {% endfor %}
     </div>
+    <div class="ref-column">
+      <div class="paper ref-paper">
+        <div class="ref-section ref-visualize"{% if reference.image %} style="background-image: url('{% url 'reference_image' reference.pk %}')"{% endif %}>
+          <a class="button-outline ref-button" href="{% url 'reference_visualization' reference.pk %}">Visualize</a>
+          <a class="button-outline ref-button" href="/jobs/references/?ref={{ reference.pk }}">Map Cells</a>
+        </div>
+      </div>
+      <div class="paper ref-paper">
+        <div class="ref-section">
+          <span class="ref-section-title">Details</span>
+          <div class="ref-details-item"><span class="ref-details-key">Reference Name</span><span>{{ name }}</span></div>
+          <div class="ref-details-item"><span class="ref-details-key">Foundation Model</span><span>{{ foundation_model }}</span></div>
+          <div class="ref-details-item"><span class="ref-details-key">Cell Count</span><span>{{ cell_count }}</span></div>
+        </div>
+      </div>
+    </div>
   </div>
   {% else %}
-  <div class="ref-columns{% if tab == 'overview' %} ref-columns--overview{% endif %}">
+  <div class="ref-columns">
     <div class="ref-column ref-column--main">
       {% if tab == 'overview' %}
       <div class="paper ref-paper">
@@ -91,11 +107,11 @@
       {% endif %}
     </div>
     <div class="ref-column">
-      {% if tab == 'overview' %}
+      {% if True %}
       <div class="paper ref-paper">
         <div class="ref-section ref-visualize"{% if reference.image %} style="background-image: url('{% url 'reference_image' reference.pk %}')"{% endif %}>
           <a class="button-outline ref-button" href="{% url 'reference_visualization' reference.pk %}">Visualize</a>
-          <a class="button-outline ref-button" href="/jobs/references/?ref={{ reference.pk }}">Map data</a>
+          <a class="button-outline ref-button" href="/jobs/references/?ref={{ reference.pk }}">Map Cells</a>
         </div>
       </div>
       {% endif %}
