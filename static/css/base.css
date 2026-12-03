@@ -406,7 +406,7 @@ body.base-root {
   box-sizing: border-box;
   width: 100%;
   max-width: 800px;
-  padding: 0 40px;
+  padding: 32px 40px 0;
   color: var(--color-text);
   font-size: var(--font-size-500);
   line-height: 24px;
@@ -491,7 +491,10 @@ body.base-root {
     padding: 8px 12px;
   }
 
-  .static-page { padding: 0 8px; }
+  .static-page { padding: 24px 20px 0; }
+  .static-page h1 { font-size: 28px; line-height: 38px; letter-spacing: -0.5px; }
+  .static-page-actions { flex-direction: column; align-items: stretch; gap: 12px; }
+  .static-page-actions a { text-align: center; }
 
   .site-footer {
     flex-direction: column;
