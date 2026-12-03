@@ -91,6 +91,19 @@ body.base-root {
   background-color: var(--color-page);
 }
 
+.header-nav-cta {
+  padding: 10px 16px;
+  margin-left: 4px;
+  border-radius: var(--radius-sm);
+  box-shadow: var(--shadow-button-primary);
+  background: var(--color-primary);
+  color: var(--color-white);
+  font-size: var(--font-size-400);
+  line-height: 20px;
+  font-weight: 500;
+  text-decoration: none;
+}
+
 /* Below 768px the nav and user links collapse behind the menu button. */
 .header-menu { display: contents; }
 
