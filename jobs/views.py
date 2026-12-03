@@ -164,7 +164,7 @@ def _publication_fields(publication):
 def reference_explore(request):
     groups = (
         ReferenceGroup.objects
-        .exclude(default_version=None)
+        .filter(default_version__is_active=True)
         .exclude(default_version__metadata=None)
         .select_related('default_version')
         .order_by('display_order', 'title')
