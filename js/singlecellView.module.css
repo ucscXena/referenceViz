@@ -62,6 +62,16 @@
 	z-index: 10;
 }
 
+.tooltipSource {
+	font-size: 0.7rem;
+	font-weight: 600;
+	text-transform: uppercase;
+	letter-spacing: 0.04em;
+	color: #888;
+	margin-right: 6px;
+	white-space: nowrap;
+}
+
 .tooltipLines {
 	display: flex;
 	flex-direction: column;
