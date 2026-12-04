@@ -233,6 +233,14 @@ body.base-root {
   font-weight: 500;
 }
 
+.allauth-signin-hint {
+  margin: 12px 0 0;
+  font-size: var(--font-size-400);
+  color: var(--color-text-muted);
+  text-align: center;
+  line-height: 1.5;
+}
+
 .btn-provider:hover {
   background-color: var(--color-primary-hover);
   color: var(--color-white);
