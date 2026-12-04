@@ -10,6 +10,17 @@ from .aws import boto_client
 
 TOP_N = 15
 
+_GENERATED_COLUMN_PREFIXES = ('prediction_by_',)
+_GENERATED_COLUMN_NAMES = frozenset({'prediction_mean_euclidean_distance'})
+
+
+def _is_generated_column(name):
+    """Return True if this column was added by the mapping pipeline, not supplied by the user."""
+    return (
+        any(name.startswith(p) for p in _GENERATED_COLUMN_PREFIXES)
+        or name in _GENERATED_COLUMN_NAMES
+    )
+
 
 def _distribution(col, total):
     """Return (unclassified_count, top-N entries list) for a dictionary column."""
@@ -78,19 +89,19 @@ def summarize_arrow_bytes(body):
     user_label_names = [
         f.name for f in schema
         if f.name not in ('x', 'y')
-        and not f.name.startswith('prediction_by_')
+        and not _is_generated_column(f.name)
         and pyarrow.types.is_dictionary(f.type)
     ]
     numeric_names = [
         f.name for f in schema
         if f.name not in ('x', 'y')
-        and not f.name.startswith('prediction_by_')
+        and not _is_generated_column(f.name)
         and (pyarrow.types.is_integer(f.type) or pyarrow.types.is_floating(f.type))
     ]
     boolean_names = [
         f.name for f in schema
         if f.name not in ('x', 'y')
-        and not f.name.startswith('prediction_by_')
+        and not _is_generated_column(f.name)
         and pyarrow.types.is_boolean(f.type)
     ]
 
