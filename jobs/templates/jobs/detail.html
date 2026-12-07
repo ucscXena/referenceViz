@@ -256,10 +256,10 @@ const VIZ_ICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20
     const legBaseY = legTitleY + maxRadius + 8;
 
     // Size sub-legend: 3 bottom-aligned circles at 25%, 50%, 100% of max count
-    const sizeItems = [{f: 0.25, label: '25%'}, {f: 0.5, label: '50%'}, {f: 1.0, label: 'max'}];
+    const sizeItems = [{f: 0.25, label: '25%'}, {f: 0.5, label: '50%'}, {f: 1.0, label: '100%'}];
     const sColW = maxRadius * 2 + 8;
     const sX0 = rowLabelW + 4;
-    parts.push(`<text x="${sX0}" y="${legTitleY}" style="${legTitleStyle}">Cell count</text>`);
+    parts.push(`<text x="${sX0}" y="${legTitleY}" style="${legTitleStyle}">Cell count (% of max)</text>`);
     sizeItems.forEach(({f, label}, i) => {
       const r = parseFloat((2 + (maxRadius - 2) * Math.sqrt(f)).toFixed(1));
       const cx = sX0 + 56 + i * sColW + maxRadius;
