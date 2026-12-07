@@ -257,7 +257,7 @@ const VIZ_ICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20
 
     // Size sub-legend: 3 bottom-aligned circles at 25%, 50%, 100% of max count
     const sizeItems = [{f: 0.25, label: '25%'}, {f: 0.5, label: '50%'}, {f: 1.0, label: '100%'}];
-    const sColW = maxRadius * 2 + 8;
+    const sColW = maxRadius * 2 + 24;
     const sX0 = rowLabelW + 4;
     parts.push(`<text x="${sX0}" y="${legTitleY}" style="${legTitleStyle}">Cell count (% of max)</text>`);
     sizeItems.forEach(({f, label}, i) => {
@@ -271,7 +271,7 @@ const VIZ_ICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20
     // Opacity sub-legend: 3 same-size circles at 0%, 50%, 100% row fraction
     const opacR = Math.max(6, Math.round(maxRadius * 0.5));
     const opacItems = [{frac: 0, label: '0%'}, {frac: 0.5, label: '50%'}, {frac: 1.0, label: '100%'}];
-    const oColW = opacR * 2 + 10;
+    const oColW = opacR * 2 + 24;
     const oX0 = sX0 + 64 + sizeItems.length * sColW + 16;
     parts.push(`<text x="${oX0}" y="${legTitleY}" style="${legTitleStyle}">Row fraction</text>`);
     opacItems.forEach(({frac, label}, i) => {
