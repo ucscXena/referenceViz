@@ -89,7 +89,7 @@
       <div class="paper ref-paper">
         <div class="ref-section ref-visualize"{% if reference.image %} style="background-image: url('{% url 'reference_image' reference.pk %}')"{% endif %}>
           <a class="button-outline ref-button" href="{% url 'reference_visualization' reference.pk %}">Visualize</a>
-          <a class="button-outline ref-button" href="/jobs/references/?ref={{ reference.pk }}">Map Cells</a>
+          <a class="button-outline ref-button" href="/jobs/references/?ref={{ reference.pk }}">New Mapping</a>
         </div>
       </div>
       <div class="paper ref-paper">
