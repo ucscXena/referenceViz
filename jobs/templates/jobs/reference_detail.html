@@ -47,55 +47,34 @@
     {% endfor %}
   </nav>
 
-  {% if tab == 'publications' %}
   <div class="ref-columns">
-    <div class="ref-publications">
-      {% for publication in publications %}
-      <section class="ref-publication">
-        <h4>{{ publication.title }}</h4>
-        {% if publication.doi_url %}
-        <span class="ref-citation">{{ publication.citation }} <a href="{{ publication.doi_url }}" target="_blank" rel="noopener noreferrer">{{ publication.doi_url }}</a></span>
-        {% endif %}
-        {% if publication.raw_data %}
-        <div class="ref-raw-data">
-          <span class="ref-raw-data-title">Raw Data</span>
-          <span>{% for item in publication.raw_data %}{% if not forloop.first %}<span>, </span>{% endif %}<a href="{{ item.uri }}" title="{{ item.uri }}" target="_blank" rel="noopener noreferrer">{{ item.filename }}</a>{% endfor %}</span>
-        </div>
-        {% endif %}
-      </section>
-      {% empty %}
-      <section class="ref-publication"><span class="ref-markdown">No publications found.</span></section>
-      {% endfor %}
-    </div>
-    <div class="ref-column">
-      <div class="paper ref-paper">
-        <div class="ref-section ref-visualize"{% if reference.image %} style="background-image: url('{% url 'reference_image' reference.pk %}')"{% endif %}>
-          <a class="button-outline ref-button" href="{% url 'reference_visualization' reference.pk %}">Visualize</a>
-          <a class="button-outline ref-button" href="/jobs/references/?ref={{ reference.pk }}">Map Cells</a>
-        </div>
-      </div>
-      <div class="paper ref-paper">
-        <div class="ref-section">
-          <span class="ref-section-title">Details</span>
-          <div class="ref-details-item"><span class="ref-details-key">Reference Name</span><span>{{ name }}</span></div>
-          <div class="ref-details-item"><span class="ref-details-key">Foundation Model</span><span>{{ foundation_model }}</span></div>
-          <div class="ref-details-item"><span class="ref-details-key">Cell Count</span><span>{{ cell_count }}</span></div>
-        </div>
-      </div>
-    </div>
-  </div>
-  {% else %}
-  <div class="ref-columns">
-    <div class="ref-column ref-column--main">
-      {% if tab == 'overview' %}
+    <div class="{% if tab == 'publications' %}ref-publications{% else %}ref-column ref-column--main{% endif %}">
+      {% if tab == 'publications' %}
+        {% for publication in publications %}
+        <section class="ref-publication">
+          <h4>{{ publication.title }}</h4>
+          {% if publication.doi_url %}
+          <span class="ref-citation">{{ publication.citation }} <a href="{{ publication.doi_url }}" target="_blank" rel="noopener noreferrer">{{ publication.doi_url }}</a></span>
+          {% endif %}
+          {% if publication.raw_data %}
+          <div class="ref-raw-data">
+            <span class="ref-raw-data-title">Raw Data</span>
+            <span>{% for item in publication.raw_data %}{% if not forloop.first %}<span>, </span>{% endif %}<a href="{{ item.uri }}" title="{{ item.uri }}" target="_blank" rel="noopener noreferrer">{{ item.filename }}</a>{% endfor %}</span>
+          </div>
+          {% endif %}
+        </section>
+        {% empty %}
+        <section class="ref-publication"><span class="ref-markdown">No publications found.</span></section>
+        {% endfor %}
+      {% elif tab == 'overview' %}
       <div class="paper ref-paper">
         <div class="ref-section ref-section--tight">
           <span class="ref-section-title">Description</span>
           <div class="ref-markdown">{{ abstract_html }}</div>
         </div>
       </div>
-      {% endif %}
-      {% if tab == 'wrangling_notes' %}
+      <div class="paper ref-paper" id="reference-charts"></div>
+      {% elif tab == 'wrangling_notes' %}
       <div class="paper ref-paper">
         <div class="ref-section ref-section--tight">
           <span class="ref-section-title">Wrangling Notes</span>
@@ -107,14 +86,12 @@
       {% endif %}
     </div>
     <div class="ref-column">
-      {% if True %}
       <div class="paper ref-paper">
         <div class="ref-section ref-visualize"{% if reference.image %} style="background-image: url('{% url 'reference_image' reference.pk %}')"{% endif %}>
           <a class="button-outline ref-button" href="{% url 'reference_visualization' reference.pk %}">Visualize</a>
           <a class="button-outline ref-button" href="/jobs/references/?ref={{ reference.pk }}">Map Cells</a>
         </div>
       </div>
-      {% endif %}
       <div class="paper ref-paper">
         <div class="ref-section">
           <span class="ref-section-title">Details</span>
@@ -125,7 +102,6 @@
       </div>
     </div>
   </div>
-  {% endif %}
 </div>
 
 {% if charts %}
