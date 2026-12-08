@@ -59,7 +59,7 @@ var scale = um =>
 
 var hoverTooltipView = ({label, color, source}, onClose, frozen, hasScale, hasOverlay) =>
 	div({className: styles.tooltip, style: {top: hasScale ? '28px' : '4px'}},
-		hasOverlay ? div({className: styles.tooltipSource}, source === 'overlay' ? 'Your cells' : 'Reference') : null,
+		hasOverlay ? div({className: styles.tooltipSource}, source === 'overlay' ? 'My cells' : 'Reference') : null,
 		color ? div({className: legendStyles.colorBox, style: {backgroundColor: color}}) : null,
 		Array.isArray(label)
 			? div({className: styles.tooltipLines}, ...label.map(l => div(l)))
