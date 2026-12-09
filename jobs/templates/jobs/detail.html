@@ -183,6 +183,13 @@ const VIZ_ICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20
     return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
   }
 
+  function fmtCount(n) {
+    if (n >= 1e9) return (n / 1e9).toFixed(1).replace(/\.0$/, '') + 'G';
+    if (n >= 1e6) return (n / 1e6).toFixed(1).replace(/\.0$/, '') + 'M';
+    if (n >= 1e3) return (n / 1e3).toFixed(1).replace(/\.0$/, '') + 'k';
+    return String(n);
+  }
+
   function renderDotPlotSvg(chart) {
     const { rows, cols, matrix, row_totals } = chart.data;
     const maxRowLen = Math.max(...rows.map(l => l.length));
@@ -256,10 +263,14 @@ const VIZ_ICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20
     const legBaseY = legTitleY + maxRadius + 8;
 
     // Size sub-legend: 3 bottom-aligned circles at 25%, 50%, 100% of max count
-    const sizeItems = [{f: 0.25, label: '25%'}, {f: 0.5, label: '50%'}, {f: 1.0, label: '100%'}];
+    const sizeItems = [
+      {f: 0.25, label: fmtCount(Math.round(0.25 * maxCount))},
+      {f: 0.5,  label: fmtCount(Math.round(0.5  * maxCount))},
+      {f: 1.0,  label: fmtCount(maxCount)},
+    ];
     const sColW = maxRadius * 2 + 24;
     const sX0 = rowLabelW + 4;
-    parts.push(`<text x="${sX0}" y="${legTitleY}" style="${legTitleStyle}">Cell count (% of max)</text>`);
+    parts.push(`<text x="${sX0}" y="${legTitleY}" style="${legTitleStyle}">Cell count</text>`);
     sizeItems.forEach(({f, label}, i) => {
       const r = parseFloat((2 + (maxRadius - 2) * Math.sqrt(f)).toFixed(1));
       const cx = sX0 + 56 + i * sColW + maxRadius;
