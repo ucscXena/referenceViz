@@ -506,6 +506,10 @@ document.getElementById('filter-search-clear').addEventListener('mousedown', e =
 });
 window.addEventListener('resize', () => {
   if (searchPanel) positionSearchPanel();
+  if (window.innerWidth >= 1280) {
+    sidebar.classList.remove('mobile-open');
+    overlay.classList.remove('open');
+  }
 });
 
 document.addEventListener('keydown', e => {
@@ -513,6 +517,7 @@ document.addEventListener('keydown', e => {
   closeSearchPanel();
   closeSortMenu();
   closePopover();
+  if (window.innerWidth >= 1280) exploreRoot.classList.remove('sidebar-open');
 });
 document.getElementById('filter-clear').addEventListener('click', () => {
   FACETS.forEach(({key}) => selected[key].clear());
@@ -521,12 +526,17 @@ document.getElementById('filter-clear').addEventListener('click', () => {
 
 applyFilters();
 
-// Mobile sidebar toggle
+// Sidebar toggle — inline on desktop, overlay slide-in on mobile
 const sidebar = document.querySelector('.explore-sidebar');
+const exploreRoot = document.querySelector('.explore-root');
 const overlay = document.getElementById('sidebar-overlay');
 document.getElementById('mobile-filter-toggle')?.addEventListener('click', () => {
-  sidebar.classList.add('mobile-open');
-  overlay.classList.add('open');
+  if (window.innerWidth >= 1280) {
+    exploreRoot.classList.toggle('sidebar-open');
+  } else {
+    sidebar.classList.add('mobile-open');
+    overlay.classList.add('open');
+  }
 });
 overlay.addEventListener('click', () => {
   sidebar.classList.remove('mobile-open');

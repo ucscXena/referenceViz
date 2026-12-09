@@ -126,6 +126,7 @@ def reference_detail(request, reference_id, tab='overview'):
         context['charts'] = [
             {'label': label, 'order': order, 'points': _chart_points(metadata.get(key))}
             for key, label, order in REFERENCE_CHARTS
+            if metadata.get(key)
         ]
     elif tab == 'cells':
         context['charts'] = [{
@@ -152,6 +153,7 @@ def reference_visualization(request, reference_id):
     return render(request, 'jobs/reference_visualization.html', {
         'name': reference.metadata.get('reference_name') or reference.group.title,
         'src': f'{settings.PYRAMID_URL}?{urlencode(query, quote_via=quote)}',
+        'reference_id': reference_id,
     })
 
 

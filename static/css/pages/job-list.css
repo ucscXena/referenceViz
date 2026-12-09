@@ -32,8 +32,6 @@ tr.job-row-alt td {
 .status-error-info .material-icons { font-size: 15px; }
 .status-error-info:hover { opacity: 0.7; }
 
-.kebab-btn { padding: 3px 4px; min-width: 0; }
-.kebab-btn .material-icons { font-size: var(--font-size-600); color: var(--gray-400); }
 .share-popover {
   position: absolute;
   display: none;
@@ -52,6 +50,7 @@ tr.job-row-alt td {
   border: none;
   cursor: pointer;
   font-size: var(--font-size-400);
+  line-height: 20px;
   color: var(--gray-800);
   white-space: nowrap;
   text-align: left;
@@ -60,6 +59,7 @@ tr.job-row-alt td {
 .popover-btn:disabled { color: #bbb; cursor: default; }
 .popover-btn:disabled:hover { background: none; }
 .popover-divider { height: 1px; background: var(--gray-200); margin: 4px 0; }
+.popover-copied { padding: 9px 14px; font-size: var(--font-size-400); line-height: 20px; color: var(--color-success, #2e7d32); }
 .popover-btn .material-icons { font-size: var(--font-size-500); color: var(--gray-500); }
 .popover-stop { color: var(--color-error); }
 .popover-stop:hover { background: var(--color-error-bg); }

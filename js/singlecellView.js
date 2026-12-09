@@ -57,8 +57,9 @@ var scale = um =>
 	div({className: styles.scale},
 		span(), span(), span(), span(`${um == null ? '-' : um.toFixed()} \u03BCm`));
 
-var hoverTooltipView = ({label, color}, onClose, frozen, hasScale) =>
+var hoverTooltipView = ({label, color, source}, onClose, frozen, hasScale, hasOverlay) =>
 	div({className: styles.tooltip, style: {top: hasScale ? '28px' : '4px'}},
+		hasOverlay ? div({className: styles.tooltipSource}, source === 'overlay' ? 'My cells' : 'Reference') : null,
 		color ? div({className: legendStyles.colorBox, style: {backgroundColor: color}}) : null,
 		Array.isArray(label)
 			? div({className: styles.tooltipLines}, ...label.map(l => div(l)))
@@ -356,7 +357,7 @@ export default el(class SinglecellView extends PureComponent {
 					null,
 				...(unit ? [scale(this.state.scale)] : []),
 				...(hoverTooltip ?
-					[hoverTooltipView(hoverTooltip, onClose, tooltipFrozen, unit)]
+					[hoverTooltipView(hoverTooltip, onClose, tooltipFrozen, unit, !!overlay)]
 					: []),
 				...(detailPanel ?
 					[detailPanelView(detailPanel, this.onCloseDetail)]

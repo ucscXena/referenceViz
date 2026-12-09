@@ -91,6 +91,19 @@ body.base-root {
   background-color: var(--color-page);
 }
 
+.header-nav-cta {
+  padding: 10px 16px;
+  margin-left: 4px;
+  border-radius: var(--radius-sm);
+  box-shadow: var(--shadow-button-primary);
+  background: var(--color-primary);
+  color: var(--color-white);
+  font-size: var(--font-size-400);
+  line-height: 20px;
+  font-weight: 500;
+  text-decoration: none;
+}
+
 /* Below 768px the nav and user links collapse behind the menu button. */
 .header-menu { display: contents; }
 
@@ -218,6 +231,13 @@ body.base-root {
   border-radius: var(--radius-sm);
   text-decoration: none;
   font-weight: 500;
+}
+
+.allauth-signin-hint {
+  margin: 12px 0 0;
+  font-size: var(--font-size-400);
+  color: var(--color-text-muted);
+  line-height: 1.5;
 }
 
 .btn-provider:hover {
@@ -406,7 +426,7 @@ body.base-root {
   box-sizing: border-box;
   width: 100%;
   max-width: 800px;
-  padding: 0 40px;
+  padding: 32px 40px 0;
   color: var(--color-text);
   font-size: var(--font-size-500);
   line-height: 24px;
@@ -440,6 +460,8 @@ body.base-root {
 }
 
 .static-page p a:hover { text-decoration: underline; }
+.home-uce-link { color: inherit !important; text-decoration: underline; }
+.home-uce-link:hover { text-decoration: underline; }
 
 .static-page-actions {
   display: flex;
@@ -491,7 +513,10 @@ body.base-root {
     padding: 8px 12px;
   }
 
-  .static-page { padding: 0 8px; }
+  .static-page { padding: 24px 20px 0; }
+  .static-page h1 { font-size: 28px; line-height: 38px; letter-spacing: -0.5px; }
+  .static-page-actions { flex-direction: column; align-items: stretch; gap: 12px; }
+  .static-page-actions a { text-align: center; }
 
   .site-footer {
     flex-direction: column;

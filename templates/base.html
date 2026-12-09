@@ -37,8 +37,9 @@
       <div class="header-menu" id="header-menu">
       <nav class="header-nav">
         <a href="/references/" class="header-nav-link{% if '/references/' in request.path %} header-nav-link--active{% endif %}">References</a>
-        <a href="/jobs/" class="header-nav-link{% if '/jobs/' in request.path %} header-nav-link--active{% endif %}">My Dashboard</a>
+        <a href="/jobs/" class="header-nav-link{% if '/jobs/' in request.path %} header-nav-link--active{% endif %}">My Mappings</a>
         <a href="/contact/" class="header-nav-link{% if '/contact/' in request.path %} header-nav-link--active{% endif %}">Contact us</a>
+        <a href="{% if reference_id %}/jobs/references/?ref={{ reference_id }}{% elif reference %}/jobs/references/?ref={{ reference.pk }}{% else %}/jobs/references/{% endif %}" class="header-nav-cta">New Mapping</a>
       </nav>
       {% if user.email %}
       <div class="header-user">

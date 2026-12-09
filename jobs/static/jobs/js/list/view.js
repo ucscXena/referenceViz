@@ -135,7 +135,7 @@ function downloadCellContent(proj, job, dispatch) {
             dispatch('OPEN_KEBAB', { projId: proj.id, jobId: job.id, vizUrl, isPublic: proj.public, isComplete: true, canRerun: true, rect })
           },
         },
-          MI('more_vert')),
+          'More'),
       ),
     ]
   }
@@ -150,7 +150,7 @@ function downloadCellContent(proj, job, dispatch) {
           const rect = e.currentTarget.getBoundingClientRect()
           dispatch('OPEN_KEBAB', { projId: proj.id, jobId: job.id, vizUrl: null, isPublic: false, isComplete: false, canRerun: !!proj.can_rerun, rect })
         },
-      }, MI('more_vert')),
+      }, 'More'),
     ]
   }
   return ['—']
@@ -298,15 +298,16 @@ function sharePopover(ui, dispatch) {
     style: popoverStyle(sh.rect, true),
     onClick: (e) => e.stopPropagation(),
   },
-    h('button', {
-      type: 'button', class: 'popover-btn popover-share',
-      title: 'Copy a link to this visualization',
-      onClick: (e) => {
-        e.stopPropagation()
-        dispatch('CLOSE_POPOVERS')
-        dispatch('COPY_VIZ_LINK', { projId: sh.projId, jobId: sh.jobId, vizUrl: sh.vizUrl, isPublic: sh.isPublic })
-      },
-    }, 'Link to visualization'),
+    sh.copiedLink
+      ? h('div', { class: 'popover-copied' }, '✓ Copied!')
+      : h('button', {
+          type: 'button', class: 'popover-btn popover-share',
+          title: 'Copy a link to this visualization',
+          onClick: (e) => {
+            e.stopPropagation()
+            dispatch('COPY_VIZ_LINK', { projId: sh.projId, jobId: sh.jobId, vizUrl: sh.vizUrl, isPublic: sh.isPublic })
+          },
+        }, 'Link to visualization'),
     h('button', {
       type: 'button', class: 'popover-btn popover-disable',
       title: 'Remove access to this visualization',

@@ -134,6 +134,10 @@ export const handlers = {
     if (!state.jobs.has(jobId)) return state
     return updateIn(state, ['jobs', jobId], job => ({ ...job, status: 'error', error: message || 'Upload failed' }))
   },
+
+  SET_SHARE_COPIED(state) {
+    return updateIn(state, ['ui', 'openShare'], s => s ? merge(s, { copiedLink: true }) : s)
+  },
 }
 
 // ── Effect handlers (-POST!) ─────────────────────────────────────────────────
@@ -239,6 +243,8 @@ export const effects = {
         inp.value = url; document.body.appendChild(inp); inp.select()
         document.execCommand('copy'); inp.remove()
       })
+      dispatch('SET_SHARE_COPIED')
+      setTimeout(() => dispatch('CLOSE_POPOVERS'), 2000)
     }
     if (!isPublic) {
       fetch(`/jobs/projections/${projId}/set-public/`, {
