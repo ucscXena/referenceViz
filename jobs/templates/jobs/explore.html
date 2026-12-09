@@ -56,7 +56,7 @@ function buildCard(ref) {
   card.dataset.id = ref.id;
 
   const imgHtml = ref.has_image
-    ? `<img src="/jobs/references/${ref.reference_id}/image/" alt="Reference visualization for ${ref.title}" loading="lazy">`
+    ? `<img src="/jobs/references/${ref.reference_id}/image/?w=920" alt="Reference visualization for ${ref.title}" loading="lazy">`
     : `<span class="ref-no-image">◉</span>`;
 
   card.innerHTML = `

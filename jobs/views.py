@@ -55,7 +55,28 @@ def reference_image(request, reference_id):
     if not reference.image:
         raise Http404
     data = bytes(reference.image)  # bytes on SQLite, memoryview on PostgreSQL
-    return HttpResponse(data, content_type=reference.image_content_type or 'image/webp')
+    content_type = reference.image_content_type or 'image/webp'
+
+    width = request.GET.get('w')
+    if width:
+        try:
+            from PIL import Image
+            import io
+            w = int(width)
+            img = Image.open(io.BytesIO(data))
+            if w < img.width:
+                h = round(img.height * w / img.width)
+                img = img.resize((w, h), Image.LANCZOS)
+                buf = io.BytesIO()
+                img.save(buf, format='WEBP', quality=85)
+                data = buf.getvalue()
+                content_type = 'image/webp'
+        except Exception:
+            pass  # fall through to full-size image
+
+    response = HttpResponse(data, content_type=content_type)
+    response['Cache-Control'] = 'public, max-age=31536000, immutable'
+    return response
 
 
 def _chart_points(values):
