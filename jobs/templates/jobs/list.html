@@ -2,6 +2,12 @@
 {% load static %}
 {% block extra_head %}
 <link rel="stylesheet" href="{% static 'css/pages/job-list.css' %}">
+<link rel="modulepreload" href="{% static 'jobs/js/list/app.js' %}">
+<link rel="modulepreload" href="{% static 'jobs/js/list/state.js' %}">
+<link rel="modulepreload" href="{% static 'jobs/js/list/view.js' %}">
+<link rel="modulepreload" href="{% static 'jobs/js/list/debug.js' %}">
+<link rel="modulepreload" href="{% static 'jobs/js/list/superfine.js' %}">
+<link rel="modulepreload" href="{% static 'jobs/js/list/util.js' %}">
 {% endblock %}
 
 {% block base_content %}
