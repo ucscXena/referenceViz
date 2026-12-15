@@ -628,6 +628,22 @@ def _strip_html(text):
     return re.sub(r'<[^>]+>', '', text or '')
 
 
+def _fmt_counts(items, total, limit=None):
+    """Format metadata items as 'label: N (X%)' joined by ', '."""
+    if limit:
+        items = items[:limit]
+    parts = []
+    for item in items:
+        label = item.get('label', '')
+        count = item.get('cell_count')
+        if count and total:
+            pct = round(100 * count / total, 1)
+            parts.append(f"{label}: {count:,} ({pct}%)")
+        else:
+            parts.append(label)
+    return ', '.join(parts)
+
+
 def _interpret_columns(summary):
     """
     Call the API with a compact column inventory and return a short plain-text
@@ -769,27 +785,40 @@ def _build_system_prompt(job, chunks=None):
                     cell_str = f' — {cells:,} cells' if cells else ''
                     lines.append(f"  {pub['label']} — dataset {ds_id}{cell_str}")
 
-        if meta.get('cell_number'):
-            lines.append(f"\nReference size: {meta['cell_number']:,} cells.")
+        total = meta.get('cell_number') or 0
+        if total:
+            lines.append(f"\nReference size: {total:,} cells.")
+
+        if meta.get('organism'):
+            lines.append(f"Organism: {_fmt_counts(meta['organism'], total)}.")
 
         if meta.get('tissue'):
-            tissues = ', '.join(t['label'] for t in meta['tissue'][:8])
-            lines.append(f"Brain regions covered: {tissues}.")
+            lines.append(f"Brain regions covered: {_fmt_counts(meta['tissue'][:8], total)}.")
 
-        if meta.get('cell_type'):
-            types = ', '.join(ct['label'] for ct in meta['cell_type'])
-            lines.append(
-                f"Complete list of cell types in this reference "
-                f"(these are the exact labels used in pipeline predictions): {types}."
-            )
+        if meta.get('sex'):
+            lines.append(f"Sex: {_fmt_counts(meta['sex'], total)}.")
+
+        if meta.get('assay'):
+            lines.append(f"Assay: {_fmt_counts(meta['assay'], total)}.")
 
         if meta.get('disease'):
-            diseases = ', '.join(d['label'] for d in meta['disease'])
-            lines.append(f"Disease states in reference: {diseases}.")
+            lines.append(f"Disease states: {_fmt_counts(meta['disease'], total)}.")
 
-        if meta.get('development_stage'):
-            stages = ', '.join(s['label'] for s in meta['development_stage'][:6])
-            lines.append(f"Developmental stages: {stages}.")
+        if meta.get('normalized_age_bucket'):
+            lines.append(f"Age groups: {_fmt_counts(meta['normalized_age_bucket'], total)}.")
+
+        if meta.get('cell_type'):
+            lines.append(
+                "Complete list of cell types in this reference "
+                "(these are the exact labels used in pipeline predictions):"
+            )
+            for ct in meta['cell_type']:
+                count = ct.get('cell_count')
+                if count and total:
+                    pct = round(100 * count / total, 1)
+                    lines.append(f"  {ct['label']}: {count:,} ({pct}%)")
+                else:
+                    lines.append(f"  {ct['label']}")
 
         if proj.status == 'complete' and proj.result and proj.result.get('s3_uri'):
             existing = proj.result.get('summary')
