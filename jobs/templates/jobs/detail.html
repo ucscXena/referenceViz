@@ -371,19 +371,130 @@ const VIZ_ICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20
   }
 
   function downloadChartTsv(chart) {
-    const { rows, cols, matrix, row_totals } = chart.data;
-    const header = [chart.col_a, ...cols, 'total'].join('\t');
-    const dataRows = rows.map((label, i) =>
-      [label, ...matrix[i].map(String), row_totals[i]].join('\t')
-    );
-    const tsv = [header, ...dataRows].join('\n');
-    const blob = new Blob([tsv], { type: 'text/tab-separated-values' });
+    let text, filename;
+    if (chart.type === 'histogram') {
+      const { bin_edges, counts, column } = chart.data;
+      const header = 'bin_start\tbin_end\tcount';
+      const rows = counts.map((c, i) =>
+        `${bin_edges[i]}\t${bin_edges[i + 1]}\t${c}`
+      );
+      text = [header, ...rows].join('\n');
+      filename = `${column}_histogram.tsv`.replace(/[^\w.-]/g, '_');
+    } else {
+      const { rows, cols, matrix, row_totals } = chart.data;
+      const header = [chart.col_a, ...cols, 'total'].join('\t');
+      const dataRows = rows.map((label, i) =>
+        [label, ...matrix[i].map(String), row_totals[i]].join('\t')
+      );
+      text = [header, ...dataRows].join('\n');
+      filename = `${chart.col_a}_${chart.col_b}.tsv`.replace(/[^\w.-]/g, '_');
+    }
+    const blob = new Blob([text], { type: 'text/tab-separated-values' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `${chart.col_a}_${chart.col_b}.tsv`.replace(/[^\w.-]/g, '_');
+    a.download = filename;
     a.click();
     URL.revokeObjectURL(url);
+  }
+
+  function logTicks(min, max) {
+    const ticks = [];
+    const expMin = Math.floor(Math.log10(min));
+    const expMax = Math.ceil(Math.log10(max));
+    for (let exp = expMin; exp <= expMax; exp++) {
+      for (const mult of [1, 2, 5]) {
+        const v = mult * Math.pow(10, exp);
+        if (v >= min * 0.9999 && v <= max * 1.0001) ticks.push(v);
+      }
+    }
+    return ticks;
+  }
+
+  function niceTicks(min, max, n) {
+    const range = max - min;
+    if (range === 0) return [min];
+    const rough = range / n;
+    const mag = Math.pow(10, Math.floor(Math.log10(rough)));
+    const niceStep = [1, 2, 5, 10].map(m => m * mag).find(s => range / s <= n * 1.5) || mag;
+    const start = Math.ceil(min / niceStep) * niceStep;
+    const ticks = [];
+    for (let v = start; v <= max + niceStep * 0.001; v = parseFloat((v + niceStep).toPrecision(10))) {
+      ticks.push(v);
+    }
+    return ticks;
+  }
+
+  function fmtTickVal(v) {
+    if (v === 0) return '0';
+    const abs = Math.abs(v);
+    if (abs >= 1e6) return (v / 1e6).toPrecision(3).replace(/\.?0+$/, '') + 'M';
+    if (abs >= 1e3) return (v / 1e3).toPrecision(3).replace(/\.?0+$/, '') + 'k';
+    if (abs >= 1) return parseFloat(v.toPrecision(3)).toString();
+    return parseFloat(v.toPrecision(2)).toString();
+  }
+
+  function renderHistogramSvg(chart) {
+    const { column, n_cells, bin_edges, counts, kde_x, kde_y, median, log_scale } = chart.data;
+    const W = 580, H = 270;
+    const ml = 62, mr = 16, mt = 44, mb = 50;
+    const pw = W - ml - mr;
+    const ph = H - mt - mb;
+
+    const dataMin = bin_edges[0], dataMax = bin_edges[bin_edges.length - 1];
+    const maxCount = Math.max(...counts, ...kde_y);
+
+    function xScale(v) {
+      if (log_scale) {
+        return ml + pw * (Math.log10(v) - Math.log10(dataMin)) / (Math.log10(dataMax) - Math.log10(dataMin));
+      }
+      return ml + pw * (v - dataMin) / (dataMax - dataMin);
+    }
+    const yBottom = mt + ph;
+    function yScale(c) { return mt + ph * (1 - c / (maxCount * 1.1)); }
+
+    // Bars
+    const bars = counts.map((c, i) => {
+      const x0 = xScale(bin_edges[i]), x1 = xScale(bin_edges[i + 1]);
+      const y = yScale(c), h = Math.max(0, yBottom - y);
+      return `<rect x="${x0.toFixed(1)}" y="${y.toFixed(1)}" width="${Math.max(0, x1 - x0 - 0.5).toFixed(1)}" height="${h.toFixed(1)}" fill="#93c5fd" opacity="0.8"/>`;
+    }).join('');
+
+    // KDE line
+    const kdePts = kde_x.map((x, i) => `${xScale(x).toFixed(1)},${yScale(kde_y[i]).toFixed(1)}`).join(' ');
+    const kdePath = `<polyline points="${kdePts}" fill="none" stroke="#1e3a5f" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round"/>`;
+
+    // Median
+    const mx = xScale(median).toFixed(1);
+    const medLine = `<line x1="${mx}" y1="${mt}" x2="${mx}" y2="${yBottom}" stroke="#2563eb" stroke-width="1.5" stroke-dasharray="4,3"/>`;
+    const medLabel = `<text x="${mx}" y="${mt - 6}" text-anchor="middle" font-size="10" fill="#2563eb">median ${fmtTickVal(median)}</text>`;
+
+    // X-axis ticks
+    const xTickVals = log_scale ? logTicks(dataMin, dataMax) : niceTicks(dataMin, dataMax, 7);
+    const xTicks = xTickVals.map(v => {
+      const x = xScale(v).toFixed(1);
+      return `<line x1="${x}" y1="${yBottom}" x2="${x}" y2="${(yBottom + 4).toFixed(1)}" stroke="#aaa"/>` +
+             `<text x="${x}" y="${(yBottom + 15).toFixed(1)}" text-anchor="middle" font-size="10" fill="#555">${fmtTickVal(v)}</text>`;
+    }).join('');
+
+    // Y-axis ticks
+    const yTickVals = niceTicks(0, maxCount * 1.1, 5).filter(v => v >= 0 && v <= maxCount * 1.11);
+    const yTicks = yTickVals.map(v => {
+      const y = yScale(v).toFixed(1);
+      return `<line x1="${ml}" y1="${y}" x2="${(ml - 4).toFixed(1)}" y2="${y}" stroke="#aaa"/>` +
+             `<text x="${(ml - 7).toFixed(1)}" y="${y}" text-anchor="end" dominant-baseline="middle" font-size="10" fill="#555">${fmtTickVal(v)}</text>`;
+    }).join('');
+
+    const axes = `<line x1="${ml}" y1="${mt}" x2="${ml}" y2="${yBottom}" stroke="#ccc"/>` +
+                 `<line x1="${ml}" y1="${yBottom}" x2="${ml + pw}" y2="${yBottom}" stroke="#ccc"/>`;
+    const title = `<text x="${W / 2}" y="16" text-anchor="middle" font-size="12" font-weight="600" fill="#1e293b">${escSvg(column)}</text>`;
+    const subtitle = `<text x="${W / 2}" y="30" text-anchor="middle" font-size="10" fill="#64748b">${n_cells.toLocaleString()} cells · ${log_scale ? 'log scale' : 'linear scale'}</text>`;
+    const xLabel = `<text x="${ml + pw / 2}" y="${H - 4}" text-anchor="middle" font-size="10" fill="#666">${escSvg(column)}</text>`;
+    const yLabel = `<text transform="translate(10,${mt + ph / 2}) rotate(-90)" text-anchor="middle" font-size="10" fill="#666">cells</text>`;
+
+    return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${W} ${H}" style="max-width:100%;display:block">
+      ${axes}${bars}${kdePath}${medLine}${medLabel}${xTicks}${yTicks}${title}${subtitle}${xLabel}${yLabel}
+    </svg>`;
   }
 
   function renderPlotGroup(charts) {
@@ -391,6 +502,7 @@ const VIZ_ICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20
     const group = document.createElement('div');
     group.className = 'plot-group';
     charts.forEach(chart => {
+      const isHistogram = chart.type === 'histogram';
       const details = document.createElement('details');
       details.className = 'plot-item';
       details.dataset.colA = chart.col_a;
@@ -399,7 +511,7 @@ const VIZ_ICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20
 
       const summary = document.createElement('summary');
       const titleSpan = document.createElement('span');
-      titleSpan.textContent = chart.title || `${chart.col_a} × ${chart.col_b}`;
+      titleSpan.textContent = chart.title || (isHistogram ? chart.col_a : `${chart.col_a} × ${chart.col_b}`);
       summary.appendChild(titleSpan);
 
       const btnGroup = document.createElement('div');
@@ -416,36 +528,42 @@ const VIZ_ICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20
       });
       btnGroup.appendChild(dlBtn);
 
-      const flipBtn = document.createElement('button');
-      flipBtn.className = 'plot-flip-btn';
-      flipBtn.title = 'Flip axes';
-      flipBtn.innerHTML = '<span class="material-icons">swap_horiz</span>';
-      btnGroup.appendChild(flipBtn);
+      if (!isHistogram) {
+        const flipBtn = document.createElement('button');
+        flipBtn.className = 'plot-flip-btn';
+        flipBtn.title = 'Flip axes';
+        flipBtn.innerHTML = '<span class="material-icons">swap_horiz</span>';
+        btnGroup.appendChild(flipBtn);
 
-      summary.appendChild(btnGroup);
-      details.appendChild(summary);
+        summary.appendChild(btnGroup);
+        details.appendChild(summary);
 
-      const body = document.createElement('div');
-      body.className = 'plot-body';
-
-      let transposed = !!orientations[chart.col_a + ':' + chart.col_b];
-
-      function rerenderBody() {
-        const data = transposed ? transposeChartData(chart.data) : chart.data;
-        body.innerHTML = renderDotPlotSvg({...chart, data});
-        attachDotPlotEvents(body, data);
-      }
-      rerenderBody();
-
-      flipBtn.addEventListener('click', e => {
-        e.preventDefault();
-        e.stopPropagation();
-        transposed = !transposed;
-        setOrientation(chart.col_a, chart.col_b, transposed);
+        const body = document.createElement('div');
+        body.className = 'plot-body';
+        let transposed = !!orientations[chart.col_a + ':' + chart.col_b];
+        function rerenderBody() {
+          const data = transposed ? transposeChartData(chart.data) : chart.data;
+          body.innerHTML = renderDotPlotSvg({...chart, data});
+          attachDotPlotEvents(body, data);
+        }
         rerenderBody();
-      });
+        flipBtn.addEventListener('click', e => {
+          e.preventDefault();
+          e.stopPropagation();
+          transposed = !transposed;
+          setOrientation(chart.col_a, chart.col_b, transposed);
+          rerenderBody();
+        });
+        details.appendChild(body);
+      } else {
+        summary.appendChild(btnGroup);
+        details.appendChild(summary);
+        const body = document.createElement('div');
+        body.className = 'plot-body';
+        body.innerHTML = renderHistogramSvg(chart);
+        details.appendChild(body);
+      }
 
-      details.appendChild(body);
       group.appendChild(details);
     });
     return group;
@@ -474,6 +592,14 @@ const VIZ_ICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20
       btn.className = 'plot-ref-link';
       btn.textContent = a.textContent;
       btn.addEventListener('click', () => expandAndScrollToPlot(colA, colB));
+      a.replaceWith(btn);
+    });
+    el.querySelectorAll('a[href*="#hist:"]').forEach(a => {
+      const colA = decodeURIComponent(a.getAttribute('href').replace(/^.*#hist:/, ''));
+      const btn = document.createElement('button');
+      btn.className = 'plot-ref-link';
+      btn.textContent = a.textContent;
+      btn.addEventListener('click', () => expandAndScrollToPlot(colA, ''));
       a.replaceWith(btn);
     });
   }

@@ -654,7 +654,7 @@ def rerun_projection(request, pk):
     if not uce_s3_uri:
         return JsonResponse({'error': 'No UCE embedding found for this job.'}, status=400)
     result = projection.result or {}
-    for key in ('s3_uri', 'predictions_s3_uri'):
+    for key in ('s3_uri', 'predictions_s3_uri', 'parquet_s3_uri'):
         uri = result.get(key)
         if uri:
             delete_s3_uri(uri)
@@ -672,7 +672,7 @@ def delete_projection(request, pk):
     """Delete a projection and its S3 result files."""
     projection = get_object_or_404(Projection, pk=str(pk), job__user=request.user)
     result = projection.result or {}
-    for key in ('s3_uri', 'predictions_s3_uri'):
+    for key in ('s3_uri', 'predictions_s3_uri', 'parquet_s3_uri'):
         uri = result.get(key)
         if uri:
             delete_s3_uri(uri)
@@ -693,7 +693,7 @@ def set_projection_public(request, pk):
 
 @login_required
 def download_projection(request, pk):
-    """Presigned download for a completed projection result (parquet)."""
+    """Presigned download for a completed projection result (TSV)."""
     projection = get_object_or_404(
         Projection.objects.select_related('job', 'reference__group'),
         pk=str(pk), job__user=request.user,
@@ -841,10 +841,12 @@ def projection_callback(request):
             projection = Projection.objects.select_for_update().get(pk=str(projection.pk))
             if projection.status != 'running':
                 return JsonResponse({'status': 'ignored'})
+            prev = projection.result or {}
             projection.result = {
-                's3_uri': projection.result.get('output_s3_uri'),
-                'predictions_s3_uri': projection.result.get('predictions_s3_uri'),
-                'mapping_image_digest': projection.result.get('mapping_image_digest', ''),
+                's3_uri': prev.get('output_s3_uri'),
+                'predictions_s3_uri': prev.get('predictions_s3_uri'),
+                'parquet_s3_uri': prev.get('parquet_s3_uri'),
+                'mapping_image_digest': prev.get('mapping_image_digest', ''),
                 **({'mapping_git_commit': data['git_commit']} if data.get('git_commit') else {}),
             }
             projection.status = 'complete'

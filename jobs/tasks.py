@@ -542,6 +542,7 @@ def _submit_projection(projection, uce_s3_uri):
     )
     output_s3_uri = f"{base_uri}/output.arrow"
     predictions_s3_uri = f"{base_uri}/predictions.tsv"
+    parquet_s3_uri = f"{base_uri}/predictions.parquet"
     try:
         callback_url = f"{settings.SERVER_BASE_URL}/jobs/projection-callback/"
         batch_job_id = submit_batch_job(
@@ -549,6 +550,7 @@ def _submit_projection(projection, uce_s3_uri):
             ref_s3_uri=projection.reference.s3_uri,
             output_s3_uri=output_s3_uri,
             predictions_s3_uri=predictions_s3_uri,
+            parquet_s3_uri=parquet_s3_uri,
             callback_url=callback_url,
             job_name=f'cell-mapping-{str(projection.id)[:8]}',
         )
@@ -557,6 +559,7 @@ def _submit_projection(projection, uce_s3_uri):
         projection.result = {
             'output_s3_uri': output_s3_uri,
             'predictions_s3_uri': predictions_s3_uri,
+            'parquet_s3_uri': parquet_s3_uri,
             'submitted_at': timezone.now().isoformat(),
             'mapping_image_digest': _ecr_image_digest('cell-pipeline'),
         }
@@ -734,10 +737,12 @@ def check_projection_result(projection_id, attempt=0):
 
         if status == 'complete':
             # Same result as projection_callback, which also adds mapping_git_commit.
+            prev = projection.result or {}
             projection.result = {
-                's3_uri': projection.result.get('output_s3_uri'),
-                'predictions_s3_uri': projection.result.get('predictions_s3_uri'),
-                'mapping_image_digest': projection.result.get('mapping_image_digest', ''),
+                's3_uri': prev.get('output_s3_uri'),
+                'predictions_s3_uri': prev.get('predictions_s3_uri'),
+                'parquet_s3_uri': prev.get('parquet_s3_uri'),
+                'mapping_image_digest': prev.get('mapping_image_digest', ''),
             }
             projection.status = 'complete'
             projection.save()

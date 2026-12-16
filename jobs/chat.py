@@ -279,6 +279,58 @@ TOOLS = [
         },
     },
     {
+        'name': 'numeric_histogram',
+        'description': (
+            'Plot the distribution of a numeric column as a histogram with a KDE density curve. '
+            'Use this for QC metrics (e.g. n_genes, n_counts, pct_counts_mito, doublet scores), '
+            'prediction confidence score columns (prediction_by_*_top1_score), '
+            'and the mapping quality metric prediction_mean_euclidean_distance. '
+            'Score columns are stored as ordered categoricals but are decoded automatically. '
+            'An optional filters list restricts the plot to a cell subset — the same filter '
+            'syntax as compare_columns. '
+            'The chart appears as a collapsible panel in the response. '
+            'Reference histogram charts in your text with a markdown link: '
+            '[→ label](#hist:column_name). '
+            'Example: [→ mapping quality](#hist:prediction_mean_euclidean_distance). '
+            'Call this tool when the user asks about the distribution of a numeric column, '
+            'data quality, or how a metric is spread across their cells.'
+        ),
+        'input_schema': {
+            'type': 'object',
+            'properties': {
+                'column': {
+                    'type': 'string',
+                    'description': 'Name of the numeric column to plot.',
+                },
+                'filters': {
+                    'type': 'array',
+                    'description': 'Optional filters to restrict to a cell subset.',
+                    'items': {
+                        'type': 'object',
+                        'properties': {
+                            'column': {'type': 'string'},
+                            'op': {
+                                'type': 'string',
+                                'enum': ['lt', 'le', 'gt', 'ge', 'eq', 'ne', 'is_null', 'is_not_null'],
+                            },
+                            'value': {'description': 'Number or string to compare against'},
+                        },
+                        'required': ['column', 'op'],
+                    },
+                },
+                'reference': {
+                    'type': 'string',
+                    'description': 'Reference atlas name, only needed when the job has multiple projections.',
+                },
+                'open': {
+                    'type': 'boolean',
+                    'description': 'Whether the chart panel should be expanded by default. Defaults to true.',
+                },
+            },
+            'required': ['column'],
+        },
+    },
+    {
         'name': 'list_references',
         'description': (
             'List all available reference atlases, including those not yet run against '
@@ -445,6 +497,45 @@ def _dispatch_tool(name, tool_input, job):
                 'available_cell_types': available,
             }
         return {'results': results}
+
+    if name == 'numeric_histogram':
+        column = tool_input['column']
+        filters = tool_input.get('filters') or []
+        ref_name = tool_input.get('reference')
+
+        projections = list(
+            job.projections.filter(status='complete')
+            .select_related('reference', 'embedding').all()
+        )
+        if not projections:
+            return {'error': 'No complete projections available'}
+        dn = _projection_display_names(projections)
+        if ref_name:
+            proj = next((p for p in projections if dn[p.pk] == ref_name), None)
+            if proj is None:
+                return {'error': f'Reference {ref_name!r} not found. Available: {list(dn.values())}'}
+        else:
+            proj = projections[0]
+
+        result_meta = proj.result or {}
+        s3_uri = result_meta.get('s3_uri')
+        if not s3_uri:
+            return {'error': 'Projection result file not available'}
+        parquet_s3_uri = result_meta.get('parquet_s3_uri')
+        uce_s3_uri = proj.embedding.uce_s3_uri() if proj.embedding else None
+
+        try:
+            from .projection_summary import compute_histogram
+            return {'histogram': compute_histogram(
+                s3_uri, column, filters,
+                parquet_s3_uri=parquet_s3_uri,
+                uce_s3_uri=uce_s3_uri,
+            )}
+        except ValueError as e:
+            return {'error': str(e)}
+        except Exception as e:
+            logger.exception('compute_histogram failed for projection %s', proj.pk)
+            return {'error': str(e)}
 
     if name == 'list_references':
         from .models import Reference
@@ -1017,11 +1108,12 @@ def _db_to_api_messages(db_messages):
         else:
             content = msg.content
             if msg.charts:
-                descs = ' '.join(
-                    f"[Chart rendered ({'collapsed' if c.get('open') is False else 'expanded'}): "
-                    f"{c['col_a']} × {c['col_b']}]"
-                    for c in msg.charts
-                )
+                def _chart_desc(c):
+                    state = 'collapsed' if c.get('open') is False else 'expanded'
+                    if c.get('type') == 'histogram':
+                        return f"[Histogram rendered ({state}): {c['col_a']}]"
+                    return f"[Chart rendered ({state}): {c['col_a']} × {c['col_b']}]"
+                descs = ' '.join(_chart_desc(c) for c in msg.charts)
                 content = descs + ('\n' + content if content else '')
             result.append({'role': 'assistant', 'content': content})
     return result
@@ -1123,6 +1215,14 @@ def chat(request, pk):
                             'col_b': result['col_b'],
                             'open': b.input.get('open', True),
                             'data': result['dot_plot'],
+                        })
+                    if not is_error and 'histogram' in result:
+                        charts.append({
+                            'type': 'histogram',
+                            'col_a': result['histogram']['column'],
+                            'col_b': '',
+                            'open': b.input.get('open', True),
+                            'data': result['histogram'],
                         })
                     tool_results.append({
                         'type': 'tool_result',

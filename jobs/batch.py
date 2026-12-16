@@ -57,7 +57,7 @@ def submit_uce_batch_job(input_s3_uri, output_s3_uri, callback_url, model_s3,
 
 
 def submit_batch_job(uce_s3_uri, ref_s3_uri, output_s3_uri, predictions_s3_uri,
-                     callback_url=None, job_name='cell-mapping'):
+                     parquet_s3_uri=None, callback_url=None, job_name='cell-mapping'):
     """
     Submit a projection job to AWS Batch.
     Returns the Batch job ID.
@@ -69,6 +69,8 @@ def submit_batch_job(uce_s3_uri, ref_s3_uri, output_s3_uri, predictions_s3_uri,
         'output_s3': output_s3_uri,
         'predictions_s3': predictions_s3_uri,
     }
+    if parquet_s3_uri:
+        parameters['parquet_s3'] = parquet_s3_uri
     if callback_url:
         parameters['callback_url'] = callback_url
     response = batch.submit_job(

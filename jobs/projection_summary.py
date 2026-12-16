@@ -353,3 +353,268 @@ def compare_columns_stat(s3_uri, col_a, col_b, filters=None, s3_uri_b=None):
 def compute_projection_summary(s3_uri):
     """Download the projection Arrow file from S3 and compute cell type distributions."""
     return summarize_arrow_bytes(_download_bytes(s3_uri))
+
+
+def _read_obs_column_h5ad(body, column):
+    """Read one obs column from an h5ad file (raw bytes) using h5py.
+    Returns a float64 numpy array of non-null values.
+    Raises ValueError for missing or non-numeric columns."""
+    import h5py
+
+    with h5py.File(io.BytesIO(body), 'r') as f:
+        if 'obs' not in f:
+            raise ValueError("File has no 'obs' group")
+        obs = f['obs']
+        if column not in obs:
+            avail = sorted(k for k in obs.keys() if not k.startswith('_'))
+            raise ValueError(
+                f"Column '{column}' not found in h5ad obs. Available: {avail}"
+            )
+        item = obs[column]
+        if isinstance(item, h5py.Group):
+            # Categorical (anndata stores as group with 'categories' + 'codes')
+            cats = item['categories'][:]
+            codes = item['codes'][:]
+            if cats.dtype.kind in ('S', 'O'):
+                cats = np.array([
+                    v.decode() if isinstance(v, bytes) else str(v) for v in cats
+                ])
+            valid = codes >= 0
+            try:
+                vals = np.array([float(cats[c]) for c in codes[valid]])
+            except (ValueError, TypeError):
+                raise ValueError(
+                    f"Column '{column}' is categorical with non-numeric values. "
+                    f"Use compare_columns to see its distribution."
+                )
+        elif isinstance(item, h5py.Dataset):
+            if not (np.issubdtype(item.dtype, np.floating)
+                    or np.issubdtype(item.dtype, np.integer)):
+                raise ValueError(
+                    f"Column '{column}' has type {item.dtype} and cannot be histogrammed."
+                )
+            raw = item[:]
+            vals = raw[~np.isnan(raw.astype(float))].astype(float)
+        else:
+            raise ValueError(f"Column '{column}' has an unrecognised structure in h5ad")
+    return vals
+
+
+def _parse_bin_label(label):
+    """Parse a pipeline range label like '0.10–0.20' (en-dash) into (start, end).
+    Returns None if the label cannot be parsed as a numeric range."""
+    # Pipeline uses en-dash (U+2013) as separator in _bin_series
+    for sep in ('–', '—'):
+        if sep in label:
+            parts = label.split(sep, 1)
+            if len(parts) == 2:
+                try:
+                    return float(parts[0].strip()), float(parts[1].strip())
+                except ValueError:
+                    pass
+    return None
+
+
+def _histogram_from_vals(vals, column, n_total, n_filtered, n_bins=60):
+    """Build the histogram result dict from a raw float array."""
+    from scipy.stats import gaussian_kde as _gaussian_kde
+
+    if len(vals) == 0:
+        raise ValueError(f"No non-null values in '{column}' after filtering")
+    min_val, max_val = float(vals.min()), float(vals.max())
+    if min_val == max_val:
+        raise ValueError(f"Column '{column}' has a single unique value ({min_val}); cannot plot histogram")
+    log_scale = min_val > 0 and max_val / min_val > 20
+    if log_scale:
+        edges = np.geomspace(min_val, max_val, n_bins + 1)
+        log_min, log_max = float(np.log10(min_val)), float(np.log10(max_val))
+        kde = _gaussian_kde(np.log10(vals))
+        grid = np.linspace(log_min, log_max, 300)
+        kde_y = (kde(grid) * len(vals) * (log_max - log_min) / n_bins).tolist()
+        kde_x = (10 ** grid).tolist()
+    else:
+        edges = np.linspace(min_val, max_val, n_bins + 1)
+        kde = _gaussian_kde(vals)
+        grid = np.linspace(min_val, max_val, 300)
+        kde_y = (kde(grid) * len(vals) * (max_val - min_val) / n_bins).tolist()
+        kde_x = grid.tolist()
+    counts, _ = np.histogram(vals, bins=edges)
+    return {
+        'column': column,
+        'n_cells': len(vals),
+        'n_total': n_total,
+        'n_filtered': n_filtered,
+        'bin_edges': edges.tolist(),
+        'counts': counts.tolist(),
+        'kde_x': kde_x,
+        'kde_y': kde_y,
+        'median': float(np.median(vals)),
+        'log_scale': log_scale,
+    }
+
+
+def _apply_arrow_filter_mask(s3_uri, filters):
+    """Return (n_total, n_filtered, mask_np) where mask_np is a bool array or None."""
+    table = _load_arrow(s3_uri)
+    n_total = table.num_rows
+    mask = _compute_filter_mask(table, filters)
+    if mask is None:
+        return n_total, n_total, None
+    mask_np = mask.to_numpy(zero_copy_only=False)
+    return n_total, int(mask_np.sum()), mask_np
+
+
+def compute_histogram(s3_uri, column, filters=None, parquet_s3_uri=None, uce_s3_uri=None):
+    """
+    Compute histogram bins and KDE curve for one numeric column.
+
+    Routing:
+    - Generated prediction columns → parquet_s3_uri (raw floats, 60 bins).
+      Old jobs without a parquet raise an error asking the user to re-run.
+    - User obs columns → uce_s3_uri h5ad obs (raw floats, 60 bins).
+      Old jobs without a UCE h5ad URI fall back to the arrow file (coarse ~10 bins).
+    """
+    from collections import Counter
+
+    is_generated = _is_generated_column(column)
+
+    # --- Generated prediction columns: use parquet ---
+    if is_generated:
+        if not parquet_s3_uri:
+            raise ValueError(
+                f"Column '{column}' requires high-resolution prediction data not available "
+                f"for this job. Re-run the mapping to enable histograms of prediction columns."
+            )
+        import pyarrow.parquet as pq
+        body = _download_bytes(parquet_s3_uri)
+        pq_table = pq.read_table(io.BytesIO(body), columns=[column])
+        if column not in pq_table.schema.names:
+            full = pq.read_metadata(io.BytesIO(body)).schema.names
+            raise ValueError(
+                f"Column '{column}' not found in prediction data. "
+                f"Available: {full}"
+            )
+        if filters:
+            n_total, n_filtered, mask_np = _apply_arrow_filter_mask(s3_uri, filters)
+            if mask_np is not None:
+                pq_table = pq_table.filter(pyarrow.array(mask_np))
+        else:
+            n_total = n_filtered = pq_table.num_rows
+        vals = pq_table.column(column).combine_chunks().drop_null().to_numpy(
+            zero_copy_only=False
+        ).astype(float)
+        return _histogram_from_vals(vals, column, n_total, n_filtered)
+
+    # --- User obs columns: use UCE h5ad ---
+    if uce_s3_uri:
+        body = _download_bytes(uce_s3_uri)
+        try:
+            vals_full = _read_obs_column_h5ad(body, column)
+        except ValueError:
+            raise
+        finally:
+            del body
+        if filters:
+            n_total, n_filtered, mask_np = _apply_arrow_filter_mask(s3_uri, filters)
+            if mask_np is not None:
+                vals_full = vals_full[mask_np]
+        else:
+            n_total = n_filtered = len(vals_full)
+        return _histogram_from_vals(vals_full, column, n_total, n_filtered)
+
+    # --- Fallback: arrow file (coarsely binned, old jobs) ---
+    table = _load_arrow(s3_uri)
+    n_total = table.num_rows
+
+    if column not in table.schema.names:
+        avail = [
+            f.name for f in table.schema
+            if f.name not in ('x', 'y')
+            and (pyarrow.types.is_integer(f.type)
+                 or pyarrow.types.is_floating(f.type)
+                 or pyarrow.types.is_dictionary(f.type))
+        ]
+        raise ValueError(
+            f"Column '{column}' not found. Available numeric/score columns: {avail}"
+        )
+
+    field = table.schema.field(column)
+    is_native = pyarrow.types.is_integer(field.type) or pyarrow.types.is_floating(field.type)
+    is_dict = pyarrow.types.is_dictionary(field.type)
+    if not (is_native or is_dict):
+        raise ValueError(
+            f"Column '{column}' (type: {field.type}) is not numeric and cannot be histogrammed. "
+            f"Use compare_columns to see its categorical distribution."
+        )
+
+    if filters:
+        table = _apply_filters(table, filters)
+    n_filtered = table.num_rows
+
+    col = table.column(column).combine_chunks()
+
+    if is_native:
+        vals = col.drop_null().to_numpy(zero_copy_only=False).astype(float)
+        return _histogram_from_vals(vals, column, n_total, n_filtered)
+
+    else:
+        # Pipeline-binned ordered categorical: labels are range strings like '0.10–0.20'
+        from scipy.stats import gaussian_kde as _gaussian_kde
+        label_counts = Counter(v for v in col.to_pylist() if v is not None and v != 'nan')
+        if not label_counts:
+            raise ValueError(f"No non-null values in '{column}' after filtering")
+
+        parsed = {}
+        for lbl, cnt in label_counts.items():
+            p = _parse_bin_label(str(lbl))
+            if p is None:
+                raise ValueError(
+                    f"Column '{column}' is categorical with non-numeric values and cannot be "
+                    f"histogrammed. Use compare_columns to see its distribution."
+                )
+            parsed[lbl] = (p[0], p[1], cnt)
+
+        sorted_bins = sorted(parsed.values(), key=lambda x: x[0])
+        edges = np.array([b[0] for b in sorted_bins] + [sorted_bins[-1][1]])
+        counts = np.array([b[2] for b in sorted_bins], dtype=np.int64)
+        midpoints = np.array([(b[0] + b[1]) / 2 for b in sorted_bins])
+        n_cells = int(counts.sum())
+
+        min_val, max_val = float(edges[0]), float(edges[-1])
+        if min_val == max_val:
+            raise ValueError(f"Column '{column}' has a single unique value; cannot plot histogram")
+        log_scale = min_val > 0 and max_val / min_val > 20
+
+        weights = counts / counts.sum()
+        n_bins = len(sorted_bins)
+
+        if log_scale:
+            log_min, log_max = float(np.log10(min_val)), float(np.log10(max_val))
+            kde = _gaussian_kde(np.log10(midpoints), weights=weights)
+            grid = np.linspace(log_min, log_max, 300)
+            kde_y = (kde(grid) * n_cells * (log_max - log_min) / n_bins).tolist()
+            kde_x = (10 ** grid).tolist()
+        else:
+            kde = _gaussian_kde(midpoints, weights=weights)
+            grid = np.linspace(min_val, max_val, 300)
+            kde_y = (kde(grid) * n_cells * (max_val - min_val) / n_bins).tolist()
+            kde_x = grid.tolist()
+
+        # Approximate median from cumulative bin counts
+        cumulative = np.cumsum(counts)
+        half = n_cells / 2
+        idx = int(np.searchsorted(cumulative, half))
+        median = float(midpoints[min(idx, len(midpoints) - 1)])
+
+    return {
+        'column': column,
+        'n_cells': n_cells,
+        'n_total': n_total,
+        'n_filtered': n_filtered,
+        'bin_edges': edges.tolist(),
+        'counts': counts.tolist(),
+        'kde_x': kde_x,
+        'kde_y': kde_y,
+        'median': median,
+        'log_scale': log_scale,
+    }
