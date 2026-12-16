@@ -464,6 +464,50 @@ def _apply_arrow_filter_mask(s3_uri, filters):
     return n_total, int(mask_np.sum()), mask_np
 
 
+def compute_bar_chart(s3_uri, column, filters=None):
+    """Count values for a categorical or boolean column in the Arrow file."""
+    from collections import Counter
+    table = _load_arrow(s3_uri)
+    n_total = table.num_rows
+
+    schema = table.schema
+    field_names = {f.name for f in schema}
+    if column not in field_names:
+        cats = [f.name for f in schema
+                if pyarrow.types.is_dictionary(f.type) or pyarrow.types.is_boolean(f.type)]
+        raise ValueError(
+            f"Column '{column}' not found. Available categorical columns: {cats}"
+        )
+    col_type = schema.field(column).type
+    if not (pyarrow.types.is_dictionary(col_type) or pyarrow.types.is_boolean(col_type)):
+        raise ValueError(
+            f"Column '{column}' is numeric, not categorical. "
+            f"Use numeric_histogram to plot its distribution."
+        )
+
+    mask = _compute_filter_mask(table, filters) if filters else None
+    n_filtered = n_total
+    if mask is not None:
+        mask_np = mask.to_numpy(zero_copy_only=False)
+        n_filtered = int(mask_np.sum())
+        table = table.filter(mask)
+
+    col = table.column(column).combine_chunks()
+    counts = Counter(v for v in col.to_pylist() if v is not None)
+    n_cells = sum(counts.values())
+    bars = sorted(
+        [{'label': str(k), 'count': v} for k, v in counts.items()],
+        key=lambda x: -x['count'],
+    )
+    return {
+        'column': column,
+        'n_cells': n_cells,
+        'n_total': n_total,
+        'n_filtered': n_filtered,
+        'bars': bars,
+    }
+
+
 def compute_histogram(s3_uri, column, filters=None, parquet_s3_uri=None, uce_s3_uri=None):
     """
     Compute histogram bins and KDE curve for one numeric column.

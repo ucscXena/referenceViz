@@ -331,6 +331,56 @@ TOOLS = [
         },
     },
     {
+        'name': 'categorical_bar_chart',
+        'description': (
+            'Plot the distribution of a categorical column as a bar chart (sorted by count). '
+            'Use this for prediction label columns (prediction_by_*_top1, prediction_by_*_top2), '
+            'user-supplied cell type or tissue labels, and any other categorical column. '
+            'An optional filters list restricts the plot to a cell subset — the same filter '
+            'syntax as compare_columns. '
+            'The chart appears as a collapsible panel in the response. '
+            'Reference bar charts in your text with a markdown link: '
+            '[→ label](#bar:column_name). '
+            'Example: [→ predicted cell types](#bar:prediction_by_cell_type_top1). '
+            'Call this tool when the user asks about the distribution of a categorical column, '
+            'wants to see what cell types were predicted, or asks for a summary of any label column.'
+        ),
+        'input_schema': {
+            'type': 'object',
+            'properties': {
+                'column': {
+                    'type': 'string',
+                    'description': 'Name of the categorical column to plot.',
+                },
+                'filters': {
+                    'type': 'array',
+                    'description': 'Optional filters to restrict to a cell subset.',
+                    'items': {
+                        'type': 'object',
+                        'properties': {
+                            'column': {'type': 'string'},
+                            'op': {
+                                'type': 'string',
+                                'enum': ['lt', 'le', 'gt', 'ge', 'eq', 'ne', 'is_null', 'is_not_null'],
+                            },
+                            'value': {'description': 'Number or string to compare against'},
+                        },
+                        'required': ['column', 'op'],
+                    },
+                },
+                'reference': {
+                    'type': 'string',
+                    'description': 'Reference atlas name, only needed when the job has multiple projections.',
+                },
+                'open': {
+                    'type': 'boolean',
+                    'description': 'Whether the chart panel should be expanded by default. Defaults to true.',
+                },
+            },
+            'required': ['column'],
+        },
+    },
+    {
         'name': 'list_references',
         'description': (
             'List all available reference atlases, including those not yet run against '
@@ -535,6 +585,33 @@ def _dispatch_tool(name, tool_input, job):
             return {'error': str(e)}
         except Exception as e:
             logger.exception('compute_histogram failed for projection %s', proj.pk)
+            return {'error': str(e)}
+
+    if name == 'categorical_bar_chart':
+        column = tool_input['column']
+        filters = tool_input.get('filters') or []
+        ref_name = tool_input.get('reference')
+        projections = list(
+            job.projections.filter(status='complete').select_related('reference').all()
+        )
+        if not projections:
+            return {'error': 'No completed projections found for this job.'}
+        if ref_name:
+            proj = next((p for p in projections if p.reference.name == ref_name), None)
+            if proj is None:
+                return {'error': f"No completed projection found for reference '{ref_name}'."}
+        else:
+            proj = projections[0]
+        s3_uri = (proj.result or {}).get('s3_uri')
+        if not s3_uri:
+            return {'error': 'Projection result file not available.'}
+        try:
+            from .projection_summary import compute_bar_chart
+            return {'bar_chart': compute_bar_chart(s3_uri, column, filters)}
+        except ValueError as e:
+            return {'error': str(e)}
+        except Exception as e:
+            logger.exception('compute_bar_chart failed for projection %s', proj.pk)
             return {'error': str(e)}
 
     if name == 'list_references':
@@ -1112,6 +1189,8 @@ def _db_to_api_messages(db_messages):
                     state = 'collapsed' if c.get('open') is False else 'expanded'
                     if c.get('type') == 'histogram':
                         return f"[Histogram rendered ({state}): {c['col_a']}]"
+                    if c.get('type') == 'bar_chart':
+                        return f"[Bar chart rendered ({state}): {c['col_a']}]"
                     return f"[Chart rendered ({state}): {c['col_a']} × {c['col_b']}]"
                 descs = ' '.join(_chart_desc(c) for c in msg.charts)
                 content = descs + ('\n' + content if content else '')
@@ -1224,6 +1303,14 @@ def chat(request, pk):
                             'open': b.input.get('open', True),
                             'data': result['histogram'],
                         })
+                    if not is_error and 'bar_chart' in result:
+                        charts.append({
+                            'type': 'bar_chart',
+                            'col_a': result['bar_chart']['column'],
+                            'col_b': '',
+                            'open': b.input.get('open', True),
+                            'data': result['bar_chart'],
+                        })
                     tool_results.append({
                         'type': 'tool_result',
                         'tool_use_id': b.id,
@@ -1258,6 +1345,10 @@ def chat(request, pk):
     except anthropic.APIError as e:
         user_msg.delete()
         return JsonResponse({'error': str(e)}, status=502)
+    except Exception:
+        logger.exception('Unhandled error in chat view for job %s', pk)
+        user_msg.delete()
+        return JsonResponse({'error': 'Internal error — see server log for details'}, status=500)
 
 
 @require_POST

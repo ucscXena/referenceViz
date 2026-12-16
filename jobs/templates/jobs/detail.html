@@ -380,6 +380,12 @@ const VIZ_ICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20
       );
       text = [header, ...rows].join('\n');
       filename = `${column}_histogram.tsv`.replace(/[^\w.-]/g, '_');
+    } else if (chart.type === 'bar_chart') {
+      const { bars, column } = chart.data;
+      const header = 'label\tcount';
+      const rows = bars.map(b => `${b.label}\t${b.count}`);
+      text = [header, ...rows].join('\n');
+      filename = `${column}_counts.tsv`.replace(/[^\w.-]/g, '_');
     } else {
       const { rows, cols, matrix, row_totals } = chart.data;
       const header = [chart.col_a, ...cols, 'total'].join('\t');
@@ -497,12 +503,72 @@ const VIZ_ICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20
     </svg>`;
   }
 
+  function renderBarChartSvg(chart) {
+    const { column, n_cells, bars } = chart.data;
+    const MAX_BARS = 100;
+    const shown = bars.slice(0, MAX_BARS);
+    const extra = bars.length - shown.length;
+    const maxCount = shown.length ? shown[0].count : 1;
+
+    const barH = 18, gap = 2, perRow = barH + gap;
+    // Label thinning: show every Nth label so labels don't overlap.
+    // At 18px/bar and 10px font (needs ~13px), step=1 (all shown).
+    // Automatically increases if bar height is ever reduced.
+    const MIN_LABEL_PX = 13;
+    const labelStep = Math.max(1, Math.ceil(MIN_LABEL_PX / perRow));
+
+    const ml = 170, mr = 70, mt = 44, mb = extra ? 36 : 20;
+    const W = 580, barW = W - ml - mr;
+    const H = mt + shown.length * perRow + mb;
+
+    function xScale(v) { return ml + barW * v / (maxCount * 1.05); }
+
+    const barsEl = shown.map((b, i) => {
+      const y = mt + i * perRow;
+      const w = Math.max(1, xScale(b.count) - ml);
+      const pct = n_cells > 0 ? (b.count / n_cells * 100).toFixed(1) : '0.0';
+      const showLabel = i % labelStep === 0;
+      const labelText = b.label.length > 24 ? b.label.slice(0, 22) + '…' : b.label;
+      const tooltipText = escSvg(`${b.label}: ${b.count.toLocaleString()} (${pct}%)`);
+      const rect = `<rect x="${ml}" y="${y}" width="${w.toFixed(1)}" height="${barH}" fill="#93c5fd" opacity="0.8"><title>${tooltipText}</title></rect>`;
+      const label = showLabel
+        ? `<text x="${ml - 6}" y="${(y + barH / 2).toFixed(1)}" text-anchor="end" dominant-baseline="middle" font-size="10" fill="#374151"><title>${tooltipText}</title>${escSvg(labelText)}</text>`
+        : `<text x="${ml - 6}" y="${(y + barH / 2).toFixed(1)}" text-anchor="end" dominant-baseline="middle" font-size="10" fill="transparent"><title>${tooltipText}</title>${escSvg(labelText)}</text>`;
+      // Count label only on shown-label rows to avoid clutter
+      const countLabel = showLabel
+        ? `<text x="${(ml + w + 4).toFixed(1)}" y="${(y + barH / 2).toFixed(1)}" dominant-baseline="middle" font-size="10" fill="#555">${fmtTickVal(b.count)} (${pct}%)</text>`
+        : '';
+      return rect + label + countLabel;
+    }).join('');
+
+    const xTickVals = niceTicks(0, maxCount * 1.05, 5).filter(v => v >= 0);
+    const xTicks = xTickVals.map(v => {
+      const x = xScale(v).toFixed(1);
+      const yBottom = mt + shown.length * perRow;
+      return `<line x1="${x}" y1="${mt}" x2="${x}" y2="${yBottom}" stroke="#e5e7eb"/>` +
+             `<line x1="${x}" y1="${yBottom}" x2="${x}" y2="${(yBottom + 4).toFixed(1)}" stroke="#aaa"/>` +
+             `<text x="${x}" y="${(yBottom + 15).toFixed(1)}" text-anchor="middle" font-size="10" fill="#555">${fmtTickVal(v)}</text>`;
+    }).join('');
+
+    const yBottom = mt + shown.length * perRow;
+    const axes = `<line x1="${ml}" y1="${mt}" x2="${ml}" y2="${yBottom}" stroke="#ccc"/>` +
+                 `<line x1="${ml}" y1="${yBottom}" x2="${ml + barW}" y2="${yBottom}" stroke="#ccc"/>`;
+    const title = `<text x="${W / 2}" y="16" text-anchor="middle" font-size="12" font-weight="600" fill="#1e293b">${escSvg(column)}</text>`;
+    const subtitle = `<text x="${W / 2}" y="30" text-anchor="middle" font-size="10" fill="#64748b">${n_cells.toLocaleString()} cells</text>`;
+    const extraNote = extra ? `<text x="${W / 2}" y="${H - 8}" text-anchor="middle" font-size="10" fill="#94a3b8">… and ${extra} more ${extra === 1 ? 'category' : 'categories'} (download TSV for full list)</text>` : '';
+
+    return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${W} ${H}" style="max-width:100%;display:block">
+      ${axes}${xTicks}${barsEl}${title}${subtitle}${extraNote}
+    </svg>`;
+  }
+
   function renderPlotGroup(charts) {
     const orientations = getOrientations();
     const group = document.createElement('div');
     group.className = 'plot-group';
     charts.forEach(chart => {
       const isHistogram = chart.type === 'histogram';
+      const isBarChart = chart.type === 'bar_chart';
       const details = document.createElement('details');
       details.className = 'plot-item';
       details.dataset.colA = chart.col_a;
@@ -511,7 +577,7 @@ const VIZ_ICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20
 
       const summary = document.createElement('summary');
       const titleSpan = document.createElement('span');
-      titleSpan.textContent = chart.title || (isHistogram ? chart.col_a : `${chart.col_a} × ${chart.col_b}`);
+      titleSpan.textContent = chart.title || ((isHistogram || isBarChart) ? chart.col_a : `${chart.col_a} × ${chart.col_b}`);
       summary.appendChild(titleSpan);
 
       const btnGroup = document.createElement('div');
@@ -528,7 +594,7 @@ const VIZ_ICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20
       });
       btnGroup.appendChild(dlBtn);
 
-      if (!isHistogram) {
+      if (!isHistogram && !isBarChart) {
         const flipBtn = document.createElement('button');
         flipBtn.className = 'plot-flip-btn';
         flipBtn.title = 'Flip axes';
@@ -560,7 +626,7 @@ const VIZ_ICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20
         details.appendChild(summary);
         const body = document.createElement('div');
         body.className = 'plot-body';
-        body.innerHTML = renderHistogramSvg(chart);
+        body.innerHTML = isBarChart ? renderBarChartSvg(chart) : renderHistogramSvg(chart);
         details.appendChild(body);
       }
 
@@ -596,6 +662,14 @@ const VIZ_ICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20
     });
     el.querySelectorAll('a[href*="#hist:"]').forEach(a => {
       const colA = decodeURIComponent(a.getAttribute('href').replace(/^.*#hist:/, ''));
+      const btn = document.createElement('button');
+      btn.className = 'plot-ref-link';
+      btn.textContent = a.textContent;
+      btn.addEventListener('click', () => expandAndScrollToPlot(colA, ''));
+      a.replaceWith(btn);
+    });
+    el.querySelectorAll('a[href*="#bar:"]').forEach(a => {
+      const colA = decodeURIComponent(a.getAttribute('href').replace(/^.*#bar:/, ''));
       const btn = document.createElement('button');
       btn.className = 'plot-ref-link';
       btn.textContent = a.textContent;
@@ -751,7 +825,8 @@ const VIZ_ICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20
           renderSuggestions(assistantMsg.suggestions || [], afterEl);
         }
       })
-      .catch(() => {
+      .catch(err => {
+        console.error('Chat error:', err);
         thinking.className = 'chat-bubble chat-bubble--error';
         thinking.textContent = 'Network error — please try again.';
       })
