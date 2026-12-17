@@ -386,6 +386,12 @@ const VIZ_ICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20
       const rows = bars.map(b => `${b.label}\t${b.count}`);
       text = [header, ...rows].join('\n');
       filename = `${column}_counts.tsv`.replace(/[^\w.-]/g, '_');
+    } else if (chart.type === 'ridge_plot') {
+      const { groups, col_numeric, col_category } = chart.data;
+      const header = `${col_category}\tn_cells\tmedian`;
+      const rows = groups.map(g => `${g.label}\t${g.n_cells}\t${g.median}`);
+      text = [header, ...rows].join('\n');
+      filename = `${col_numeric}_by_${col_category}.tsv`.replace(/[^\w.-]/g, '_');
     } else {
       const { rows, cols, matrix, row_totals } = chart.data;
       const header = [chart.col_a, ...cols, 'total'].join('\t');
@@ -562,6 +568,79 @@ const VIZ_ICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20
     </svg>`;
   }
 
+  function renderRidgePlotSvg(chart) {
+    const d = chart.data;
+    const groups = d.groups;
+    if (!groups || !groups.length) return '<p style="padding:8px;color:#6b7280">No groups to display.</p>';
+
+    const W = 580, ml = 162, mr = 20, mt = 24, mb = 50;
+    const barW = W - ml - mr;
+    const rowH = Math.max(28, Math.min(50, Math.floor(700 / groups.length)));
+    const H = mt + groups.length * rowH + mb;
+    const logScale = d.log_scale;
+    const xMin = d.x_min, xMax = d.x_max;
+    const kdeX = d.kde_x;
+
+    function toSvgX(x) {
+      if (logScale) {
+        return ml + (Math.log10(x) - Math.log10(xMin)) / (Math.log10(xMax) - Math.log10(xMin)) * barW;
+      }
+      return ml + (x - xMin) / (xMax - xMin) * barW;
+    }
+
+    // Gridlines
+    const ticks = logScale ? logTicks(xMin, xMax) : niceTicks(xMin, xMax, 6);
+    let gridlines = '';
+    ticks.forEach(t => {
+      if (t < xMin || t > xMax) return;
+      const tx = toSvgX(t).toFixed(1);
+      gridlines += `<line x1="${tx}" y1="${mt}" x2="${tx}" y2="${mt + groups.length * rowH}" stroke="#e5e7eb" stroke-width="1"/>`;
+    });
+
+    // Groups: index 0 = lowest median → bottom of plot
+    let paths = '', medians = '', labels = '';
+    const n = groups.length;
+    groups.forEach((g, i) => {
+      const baseline = mt + (n - i) * rowH;
+      const peak = mt + (n - 1 - i) * rowH + 3;
+
+      const pts = kdeX.map((x, j) => {
+        const sx = toSvgX(x).toFixed(1);
+        const sy = (baseline - g.kde_y[j] * (baseline - peak)).toFixed(1);
+        return `${sx},${sy}`;
+      });
+      const x0 = toSvgX(kdeX[0]).toFixed(1);
+      const xLast = toSvgX(kdeX[kdeX.length - 1]).toFixed(1);
+      const pathD = `M ${pts.join(' L ')} L ${xLast},${baseline} L ${x0},${baseline} Z`;
+      paths += `<path d="${pathD}" fill="#93c5fd" fill-opacity="0.45" stroke="#2563eb" stroke-width="1.2"/>`;
+
+      const mx = toSvgX(g.median).toFixed(1);
+      medians += `<line x1="${mx}" y1="${(baseline - rowH * 0.55).toFixed(1)}" x2="${mx}" y2="${baseline}" stroke="#1d4ed8" stroke-width="1" stroke-dasharray="3,2"/>`;
+
+      const lbl = g.label.length > 25 ? g.label.slice(0, 24) + '…' : g.label;
+      const ly = (baseline - 2).toFixed(1);
+      labels += `<text x="${ml - 7}" y="${ly}" text-anchor="end" dominant-baseline="auto" font-size="11" fill="#374151"><title>${escSvg(g.label)} (${g.n_cells.toLocaleString()} cells, median ${fmtTickVal(g.median)})</title>${escSvg(lbl)}</text>`;
+    });
+
+    // X-axis
+    const axisY = mt + n * rowH;
+    let axis = `<line x1="${ml}" y1="${axisY}" x2="${ml + barW}" y2="${axisY}" stroke="#9ca3af" stroke-width="1"/>`;
+    ticks.forEach(t => {
+      if (t < xMin || t > xMax) return;
+      const tx = toSvgX(t).toFixed(1);
+      axis += `<line x1="${tx}" y1="${axisY}" x2="${tx}" y2="${axisY + 5}" stroke="#9ca3af" stroke-width="1"/>`;
+      axis += `<text x="${tx}" y="${axisY + 16}" text-anchor="middle" font-size="10" fill="#6b7280">${escSvg(fmtTickVal(t))}</text>`;
+    });
+    const xLbl = d.col_numeric.replace(/_/g, ' ');
+    axis += `<text x="${(ml + barW / 2).toFixed(1)}" y="${axisY + 36}" text-anchor="middle" font-size="11" fill="#374151">${escSvg(xLbl)}</text>`;
+
+    const subtitle = `<text x="${W / 2}" y="16" text-anchor="middle" font-size="10" fill="#64748b">${n} groups · ${d.n_cells.toLocaleString()} cells · ${logScale ? 'log scale' : 'linear scale'}</text>`;
+
+    return `<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}" style="max-width:100%;height:auto;overflow:visible">
+      ${subtitle}${gridlines}${paths}${medians}${labels}${axis}
+    </svg>`;
+  }
+
   function renderPlotGroup(charts) {
     const orientations = getOrientations();
     const group = document.createElement('div');
@@ -569,6 +648,7 @@ const VIZ_ICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20
     charts.forEach(chart => {
       const isHistogram = chart.type === 'histogram';
       const isBarChart = chart.type === 'bar_chart';
+      const isRidgePlot = chart.type === 'ridge_plot';
       const details = document.createElement('details');
       details.className = 'plot-item';
       details.dataset.colA = chart.col_a;
@@ -577,7 +657,7 @@ const VIZ_ICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20
 
       const summary = document.createElement('summary');
       const titleSpan = document.createElement('span');
-      titleSpan.textContent = chart.title || ((isHistogram || isBarChart) ? chart.col_a : `${chart.col_a} × ${chart.col_b}`);
+      titleSpan.textContent = chart.title || (isRidgePlot ? `${chart.col_a} by ${chart.col_b}` : (isHistogram || isBarChart) ? chart.col_a : `${chart.col_a} × ${chart.col_b}`);
       summary.appendChild(titleSpan);
 
       const btnGroup = document.createElement('div');
@@ -594,7 +674,7 @@ const VIZ_ICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20
       });
       btnGroup.appendChild(dlBtn);
 
-      if (!isHistogram && !isBarChart) {
+      if (!isHistogram && !isBarChart && !isRidgePlot) {
         const flipBtn = document.createElement('button');
         flipBtn.className = 'plot-flip-btn';
         flipBtn.title = 'Flip axes';
@@ -626,7 +706,12 @@ const VIZ_ICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20
         details.appendChild(summary);
         const body = document.createElement('div');
         body.className = 'plot-body';
-        body.innerHTML = isBarChart ? renderBarChartSvg(chart) : renderHistogramSvg(chart);
+        try {
+          body.innerHTML = isBarChart ? renderBarChartSvg(chart) : isRidgePlot ? renderRidgePlotSvg(chart) : renderHistogramSvg(chart);
+        } catch(e) {
+          console.error('Chart render error:', chart.type, e);
+          body.innerHTML = `<p style="padding:8px;color:#dc2626">Chart render error: ${escSvg(e.message)}</p>`;
+        }
         details.appendChild(body);
       }
 
@@ -674,6 +759,18 @@ const VIZ_ICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20
       btn.className = 'plot-ref-link';
       btn.textContent = a.textContent;
       btn.addEventListener('click', () => expandAndScrollToPlot(colA, ''));
+      a.replaceWith(btn);
+    });
+    el.querySelectorAll('a[href*="#ridge:"]').forEach(a => {
+      const hash = a.getAttribute('href').replace(/^.*#ridge:/, '');
+      const sep = hash.indexOf(':');
+      if (sep === -1) return;
+      const colA = decodeURIComponent(hash.slice(0, sep));
+      const colB = decodeURIComponent(hash.slice(sep + 1));
+      const btn = document.createElement('button');
+      btn.className = 'plot-ref-link';
+      btn.textContent = a.textContent;
+      btn.addEventListener('click', () => expandAndScrollToPlot(colA, colB));
       a.replaceWith(btn);
     });
   }

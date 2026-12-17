@@ -232,6 +232,82 @@ def _download_bytes(s3_uri):
     return boto_client('s3').get_object(Bucket=bucket, Key=key)['Body'].read()
 
 
+_S3_READ_AHEAD = 2 * 1024 * 1024  # 2 MB read-ahead buffer
+
+
+class _S3RangeFile:
+    """Minimal seekable file-like object over S3, enabling h5py to read HDF5
+    via byte-range requests instead of downloading the full file.
+
+    Uses a 2 MB read-ahead buffer so h5py's many small metadata reads
+    (superblock, B-tree nodes, etc.) collapse into a handful of S3 requests.
+    """
+
+    def __init__(self, bucket, key):
+        self._s3 = boto_client('s3')
+        self._bucket = bucket
+        self._key = key
+        self._size = self._s3.head_object(Bucket=bucket, Key=key)['ContentLength']
+        self._pos = 0
+        self._buf_start = 0
+        self._buf = b''
+
+    def _fill_buffer(self, offset):
+        end = min(offset + _S3_READ_AHEAD - 1, self._size - 1)
+        self._buf = self._s3.get_object(
+            Bucket=self._bucket, Key=self._key,
+            Range=f'bytes={offset}-{end}',
+        )['Body'].read()
+        self._buf_start = offset
+
+    def read(self, size=-1):
+        if size == 0 or self._pos >= self._size:
+            return b''
+        if size < 0:
+            # Unbuffered full read (rare for h5py; just fetch directly)
+            end = self._size - 1
+            data = self._s3.get_object(
+                Bucket=self._bucket, Key=self._key,
+                Range=f'bytes={self._pos}-{end}',
+            )['Body'].read()
+            self._pos += len(data)
+            return data
+        # Serve from buffer where possible, refilling as needed
+        chunks = []
+        remaining = size
+        while remaining > 0 and self._pos < self._size:
+            buf_end = self._buf_start + len(self._buf)
+            if not self._buf or self._pos < self._buf_start or self._pos >= buf_end:
+                self._fill_buffer(self._pos)
+                buf_end = self._buf_start + len(self._buf)
+            local_start = self._pos - self._buf_start
+            local_end = min(local_start + remaining, len(self._buf))
+            chunk = self._buf[local_start:local_end]
+            chunks.append(chunk)
+            self._pos += len(chunk)
+            remaining -= len(chunk)
+        return b''.join(chunks)
+
+    def seek(self, offset, whence=0):
+        if whence == 0:
+            self._pos = offset
+        elif whence == 1:
+            self._pos += offset
+        elif whence == 2:
+            self._pos = self._size + offset
+        self._pos = max(0, min(self._pos, self._size))
+        return self._pos
+
+    def tell(self):
+        return self._pos
+
+    def write(self, data):
+        raise OSError('_S3RangeFile is read-only')
+
+    def flush(self):
+        pass
+
+
 def _load_arrow(s3_uri):
     body = _download_bytes(s3_uri)
     table = pa_ipc.open_file(io.BytesIO(body)).read_all()
@@ -355,13 +431,17 @@ def compute_projection_summary(s3_uri):
     return summarize_arrow_bytes(_download_bytes(s3_uri))
 
 
-def _read_obs_column_h5ad(body, column):
-    """Read one obs column from an h5ad file (raw bytes) using h5py.
-    Returns a float64 numpy array of non-null values.
-    Raises ValueError for missing or non-numeric columns."""
+def _read_obs_column_h5ad_uri(uce_s3_uri, column, aligned=False):
+    """Read one numeric obs column from an h5ad file using S3 range requests.
+
+    If aligned=False (default): returns float64 array of non-null values only.
+    If aligned=True: returns float64 array aligned with file rows, NaN for nulls.
+    Raises ValueError for missing or non-numeric columns.
+    """
     import h5py
 
-    with h5py.File(io.BytesIO(body), 'r') as f:
+    bucket, key = uce_s3_uri.removeprefix('s3://').split('/', 1)
+    with h5py.File(_S3RangeFile(bucket, key), 'r') as f:
         if 'obs' not in f:
             raise ValueError("File has no 'obs' group")
         obs = f['obs']
@@ -372,29 +452,39 @@ def _read_obs_column_h5ad(body, column):
             )
         item = obs[column]
         if isinstance(item, h5py.Group):
-            # Categorical (anndata stores as group with 'categories' + 'codes')
             cats = item['categories'][:]
             codes = item['codes'][:]
             if cats.dtype.kind in ('S', 'O'):
                 cats = np.array([
                     v.decode() if isinstance(v, bytes) else str(v) for v in cats
                 ])
-            valid = codes >= 0
-            try:
-                vals = np.array([float(cats[c]) for c in codes[valid]])
-            except (ValueError, TypeError):
-                raise ValueError(
-                    f"Column '{column}' is categorical with non-numeric values. "
-                    f"Use compare_columns to see its distribution."
-                )
+            if aligned:
+                vals = np.full(len(codes), np.nan)
+                valid = codes >= 0
+                try:
+                    vals[valid] = np.array([float(cats[c]) for c in codes[valid]])
+                except (ValueError, TypeError):
+                    raise ValueError(
+                        f"Column '{column}' is categorical with non-numeric values. "
+                        f"Use compare_columns to see its distribution."
+                    )
+            else:
+                valid = codes >= 0
+                try:
+                    vals = np.array([float(cats[c]) for c in codes[valid]])
+                except (ValueError, TypeError):
+                    raise ValueError(
+                        f"Column '{column}' is categorical with non-numeric values. "
+                        f"Use compare_columns to see its distribution."
+                    )
         elif isinstance(item, h5py.Dataset):
             if not (np.issubdtype(item.dtype, np.floating)
                     or np.issubdtype(item.dtype, np.integer)):
                 raise ValueError(
                     f"Column '{column}' has type {item.dtype} and cannot be histogrammed."
                 )
-            raw = item[:]
-            vals = raw[~np.isnan(raw.astype(float))].astype(float)
+            raw = item[:].astype(float)
+            vals = raw if aligned else raw[~np.isnan(raw)]
         else:
             raise ValueError(f"Column '{column}' has an unrecognised structure in h5ad")
     return vals
@@ -549,22 +639,18 @@ def compute_histogram(s3_uri, column, filters=None, parquet_s3_uri=None, uce_s3_
         ).astype(float)
         return _histogram_from_vals(vals, column, n_total, n_filtered)
 
-    # --- User obs columns: use UCE h5ad ---
+    # --- User obs columns: use UCE h5ad via range requests ---
     if uce_s3_uri:
-        body = _download_bytes(uce_s3_uri)
-        try:
-            vals_full = _read_obs_column_h5ad(body, column)
-        except ValueError:
-            raise
-        finally:
-            del body
         if filters:
             n_total, n_filtered, mask_np = _apply_arrow_filter_mask(s3_uri, filters)
+            vals = _read_obs_column_h5ad_uri(uce_s3_uri, column, aligned=True)
             if mask_np is not None:
-                vals_full = vals_full[mask_np]
+                vals = vals[mask_np]
+            vals = vals[~np.isnan(vals)]
         else:
-            n_total = n_filtered = len(vals_full)
-        return _histogram_from_vals(vals_full, column, n_total, n_filtered)
+            vals = _read_obs_column_h5ad_uri(uce_s3_uri, column)
+            n_total = n_filtered = len(vals)
+        return _histogram_from_vals(vals, column, n_total, n_filtered)
 
     # --- Fallback: arrow file (coarsely binned, old jobs) ---
     table = _load_arrow(s3_uri)
@@ -661,4 +747,160 @@ def compute_histogram(s3_uri, column, filters=None, parquet_s3_uri=None, uce_s3_
         'kde_y': kde_y,
         'median': median,
         'log_scale': log_scale,
+    }
+
+
+_MAX_RIDGE_GROUPS = 50
+_MIN_RIDGE_CELLS = 10
+_RIDGE_KDE_POINTS = 60
+
+
+def compute_ridge_plot(s3_uri, col_numeric, col_category, filters=None,
+                       parquet_s3_uri=None, uce_s3_uri=None):
+    """
+    Compute ridge plot data: distribution of col_numeric grouped by col_category.
+
+    Returns up to _MAX_RIDGE_GROUPS groups (most populated), sorted by median ascending.
+    Routing for col_numeric: generated columns → parquet, user columns → UCE h5ad.
+    col_category is always read from the Arrow file.
+    """
+    from collections import defaultdict
+    from scipy.stats import gaussian_kde
+
+    # --- Categorical column from arrow ---
+    table = _load_arrow(s3_uri)
+    n_total = table.num_rows
+
+    schema = table.schema
+    if col_category not in schema.names:
+        cats = [f.name for f in schema
+                if pyarrow.types.is_dictionary(f.type) or pyarrow.types.is_boolean(f.type)]
+        raise ValueError(
+            f"Category column '{col_category}' not found. "
+            f"Available categorical columns: {cats}"
+        )
+    col_type = schema.field(col_category).type
+    if not (pyarrow.types.is_dictionary(col_type) or pyarrow.types.is_boolean(col_type)):
+        raise ValueError(
+            f"Column '{col_category}' is not categorical. "
+            f"Use numeric_histogram to plot its distribution alone."
+        )
+
+    mask_np = None
+    n_filtered = n_total
+    if filters:
+        mask = _compute_filter_mask(table, filters)
+        if mask is not None:
+            mask_np = mask.to_numpy(zero_copy_only=False)
+            n_filtered = int(mask_np.sum())
+            table = table.filter(mask)
+
+    cat_vals = table.column(col_category).combine_chunks().to_pylist()
+
+    # --- Numeric column ---
+    is_generated = _is_generated_column(col_numeric)
+
+    if is_generated:
+        if not parquet_s3_uri:
+            raise ValueError(
+                f"Column '{col_numeric}' requires high-resolution data not available for "
+                f"this job. Re-run the mapping to enable ridge plots with this column."
+            )
+        import pyarrow.parquet as pq
+        body = _download_bytes(parquet_s3_uri)
+        pq_table = pq.read_table(io.BytesIO(body), columns=[col_numeric])
+        del body
+        num_arr = pq_table.column(col_numeric).combine_chunks().to_numpy(
+            zero_copy_only=False
+        ).astype(float)
+        if mask_np is not None:
+            num_arr = num_arr[mask_np]
+    elif uce_s3_uri:
+        num_arr = _read_obs_column_h5ad_uri(uce_s3_uri, col_numeric, aligned=True)
+        if mask_np is not None:
+            num_arr = num_arr[mask_np]
+    else:
+        raise ValueError(
+            f"Column '{col_numeric}' requires UCE data not available for this job. "
+            f"Re-run the analysis to enable ridge plots with user columns."
+        )
+
+    if len(cat_vals) != len(num_arr):
+        raise ValueError(
+            f"Row count mismatch: '{col_category}' has {len(cat_vals)} rows "
+            f"but '{col_numeric}' has {len(num_arr)} rows."
+        )
+
+    # --- Group and filter ---
+    groups_raw = defaultdict(list)
+    for label, val in zip(cat_vals, num_arr):
+        if label is not None and not np.isnan(val):
+            groups_raw[label].append(val)
+
+    groups_raw = {k: np.array(v) for k, v in groups_raw.items()
+                  if len(v) >= _MIN_RIDGE_CELLS}
+    if not groups_raw:
+        raise ValueError(
+            f"No groups in '{col_category}' have >= {_MIN_RIDGE_CELLS} non-null values "
+            f"in '{col_numeric}' after filtering."
+        )
+
+    if len(groups_raw) > _MAX_RIDGE_GROUPS:
+        groups_raw = dict(
+            sorted(groups_raw.items(), key=lambda kv: -len(kv[1]))[:_MAX_RIDGE_GROUPS]
+        )
+
+    # --- Shared x-range and KDE grid ---
+    all_vals = np.concatenate(list(groups_raw.values()))
+    x_min = float(np.nanmin(all_vals))
+    x_max = float(np.nanmax(all_vals))
+    if x_min == x_max:
+        raise ValueError(f"All values in '{col_numeric}' are identical; cannot plot ridge.")
+
+    log_scale = x_min > 0 and x_max / x_min > 20
+    if log_scale:
+        kde_x = np.geomspace(x_min, x_max, _RIDGE_KDE_POINTS).tolist()
+        kde_x_eval = np.log10(np.array(kde_x))
+    else:
+        kde_x = np.linspace(x_min, x_max, _RIDGE_KDE_POINTS).tolist()
+        kde_x_eval = np.array(kde_x)
+
+    # --- Per-group KDE ---
+    result_groups = []
+    for label, vals in groups_raw.items():
+        try:
+            src = np.log10(vals[vals > 0]) if log_scale else vals
+            if len(np.unique(src)) < 2:
+                continue
+            kde = gaussian_kde(src)
+            kde_y = kde(kde_x_eval)
+            peak = kde_y.max()
+            if peak <= 0:
+                continue
+            kde_y = kde_y / peak
+        except Exception:
+            continue
+        result_groups.append({
+            'label': label,
+            'n_cells': len(vals),
+            'median': float(np.median(vals)),
+            'kde_y': kde_y.tolist(),
+        })
+
+    if not result_groups:
+        raise ValueError(f"Could not compute KDE for any group in '{col_category}'.")
+
+    result_groups.sort(key=lambda g: g['median'])
+
+    return {
+        'col_numeric': col_numeric,
+        'col_category': col_category,
+        'n_cells': n_filtered,
+        'n_total': n_total,
+        'n_filtered': n_filtered,
+        'log_scale': log_scale,
+        'x_min': x_min,
+        'x_max': x_max,
+        'kde_x': kde_x,
+        'groups': result_groups,
     }

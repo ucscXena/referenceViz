@@ -381,6 +381,56 @@ TOOLS = [
         },
     },
     {
+        'name': 'ridge_plot',
+        'description': (
+            'Plot the distribution of a numeric column grouped by a categorical column '
+            'as a ridge plot (stacked density curves, one per group). '
+            'Use this to compare how a numeric value varies across cell types or other '
+            'categories — for example, how prediction confidence scores or QC metrics '
+            'like n_genes differ between predicted cell types. '
+            'col_numeric must be a numeric column (prediction scores such as '
+            'prediction_by_*_score, QC metrics like n_genes/n_counts/percent.mito, '
+            'or prediction_mean_euclidean_distance). '
+            'col_category must be a categorical column (prediction labels, cell type, '
+            'tissue, sex, etc.). '
+            'An optional filters list restricts the plot to a cell subset. '
+            'Reference ridge plots in your text with a markdown link: '
+            '[→ label](#ridge:col_numeric:col_category). '
+            'Example: [→ confidence by cell type]'
+            '(#ridge:prediction_by_harmonized_cell_label_top1_score'
+            ':prediction_by_harmonized_cell_label_top1). '
+            'Call this tool when the user asks how a numeric value is distributed across '
+            'groups, or whether a metric varies by cell type or other category.'
+        ),
+        'input_schema': {
+            'type': 'object',
+            'properties': {
+                'col_numeric': {
+                    'type': 'string',
+                    'description': 'Name of the numeric column to plot.',
+                },
+                'col_category': {
+                    'type': 'string',
+                    'description': 'Name of the categorical column to group by.',
+                },
+                'filters': {
+                    'type': 'array',
+                    'description': 'Optional filters to restrict to a cell subset.',
+                    'items': _PREDICATE_SCHEMA,
+                },
+                'reference': {
+                    'type': 'string',
+                    'description': 'Reference atlas name, only needed when the job has multiple projections.',
+                },
+                'open': {
+                    'type': 'boolean',
+                    'description': 'Whether the chart panel should be expanded by default. Defaults to true.',
+                },
+            },
+            'required': ['col_numeric', 'col_category'],
+        },
+    },
+    {
         'name': 'list_references',
         'description': (
             'List all available reference atlases, including those not yet run against '
@@ -613,6 +663,41 @@ def _dispatch_tool(name, tool_input, job):
         except Exception as e:
             logger.exception('compute_bar_chart failed for projection %s', proj.pk)
             return {'error': str(e)}
+
+    if name == 'ridge_plot':
+        col_numeric = tool_input['col_numeric']
+        col_category = tool_input['col_category']
+        filters = tool_input.get('filters') or []
+        ref_name = tool_input.get('reference')
+        projections = list(
+            job.projections.filter(status='complete').select_related('reference').all()
+        )
+        if not projections:
+            return {'error': 'No completed projections found for this job.'}
+        if ref_name:
+            proj = next((p for p in projections if p.reference.name == ref_name), None)
+            if proj is None:
+                return {'error': f"No completed projection found for reference '{ref_name}'."}
+        else:
+            proj = projections[0]
+        result_meta = proj.result or {}
+        s3_uri = result_meta.get('s3_uri')
+        if not s3_uri:
+            return {'error': 'Projection result file not available.'}
+        parquet_s3_uri = result_meta.get('parquet_s3_uri')
+        uce_s3_uri = (proj.embedding.result or {}).get('s3_uri') if proj.embedding else None
+        try:
+            from .projection_summary import compute_ridge_plot
+            result = compute_ridge_plot(
+                s3_uri, col_numeric, col_category, filters,
+                parquet_s3_uri=parquet_s3_uri, uce_s3_uri=uce_s3_uri,
+            )
+            return {'ridge_plot': result}
+        except ValueError as e:
+            return {'error': str(e)}
+        except Exception:
+            logger.exception('compute_ridge_plot failed for projection %s', proj.pk)
+            return {'error': 'Internal error computing ridge plot — see server log.'}
 
     if name == 'list_references':
         from .models import Reference
@@ -1191,6 +1276,8 @@ def _db_to_api_messages(db_messages):
                         return f"[Histogram rendered ({state}): {c['col_a']}]"
                     if c.get('type') == 'bar_chart':
                         return f"[Bar chart rendered ({state}): {c['col_a']}]"
+                    if c.get('type') == 'ridge_plot':
+                        return f"[Ridge plot rendered ({state}): {c['col_a']} grouped by {c['col_b']}]"
                     return f"[Chart rendered ({state}): {c['col_a']} × {c['col_b']}]"
                 descs = ' '.join(_chart_desc(c) for c in msg.charts)
                 content = descs + ('\n' + content if content else '')
@@ -1310,6 +1397,14 @@ def chat(request, pk):
                             'col_b': '',
                             'open': b.input.get('open', True),
                             'data': result['bar_chart'],
+                        })
+                    if not is_error and 'ridge_plot' in result:
+                        charts.append({
+                            'type': 'ridge_plot',
+                            'col_a': result['ridge_plot']['col_numeric'],
+                            'col_b': result['ridge_plot']['col_category'],
+                            'open': b.input.get('open', True),
+                            'data': result['ridge_plot'],
                         })
                     tool_results.append({
                         'type': 'tool_result',
