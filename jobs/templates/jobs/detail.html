@@ -598,7 +598,7 @@ const VIZ_ICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20
     });
 
     // Groups: index 0 = lowest median → bottom of plot
-    let paths = '', medians = '', labels = '';
+    let paths = '', medians = '', labels = '', overlays = '';
     const n = groups.length;
     groups.forEach((g, i) => {
       const baseline = mt + (n - i) * rowH;
@@ -612,14 +612,17 @@ const VIZ_ICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20
       const x0 = toSvgX(kdeX[0]).toFixed(1);
       const xLast = toSvgX(kdeX[kdeX.length - 1]).toFixed(1);
       const pathD = `M ${pts.join(' L ')} L ${xLast},${baseline} L ${x0},${baseline} Z`;
-      paths += `<path d="${pathD}" fill="#93c5fd" fill-opacity="0.45" stroke="#2563eb" stroke-width="1.2"/>`;
+      paths += `<path data-ridx="${i}" d="${pathD}" fill="#93c5fd" fill-opacity="0.45" stroke="#2563eb" stroke-width="1.2"/>`;
 
       const mx = toSvgX(g.median).toFixed(1);
       medians += `<line x1="${mx}" y1="${(baseline - rowH * 0.55).toFixed(1)}" x2="${mx}" y2="${baseline}" stroke="#1d4ed8" stroke-width="1" stroke-dasharray="3,2"/>`;
 
       const lbl = g.label.length > 25 ? g.label.slice(0, 24) + '…' : g.label;
       const ly = (baseline - 2).toFixed(1);
-      labels += `<text x="${ml - 7}" y="${ly}" text-anchor="end" dominant-baseline="auto" font-size="11" fill="#374151"><title>${escSvg(g.label)} (${g.n_cells.toLocaleString()} cells, median ${fmtTickVal(g.median)})</title>${escSvg(lbl)}</text>`;
+      labels += `<text x="${ml - 7}" y="${ly}" text-anchor="end" dominant-baseline="auto" font-size="11" fill="#374151"><title>${escSvg(g.label)}</title>${escSvg(lbl)}</text>`;
+
+      // Transparent hit-area rect covering the full row band
+      overlays += `<rect data-ridx="${i}" x="${ml}" y="${(mt + (n - 1 - i) * rowH).toFixed(1)}" width="${barW}" height="${rowH}" fill="transparent"/>`;
     });
 
     // X-axis
@@ -637,8 +640,44 @@ const VIZ_ICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20
     const subtitle = `<text x="${W / 2}" y="16" text-anchor="middle" font-size="10" fill="#64748b">${n} groups · ${d.n_cells.toLocaleString()} cells · ${logScale ? 'log scale' : 'linear scale'}</text>`;
 
     return `<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}" style="max-width:100%;height:auto;overflow:visible">
-      ${subtitle}${gridlines}${paths}${medians}${labels}${axis}
+      ${subtitle}${gridlines}${paths}${medians}${labels}${axis}${overlays}
     </svg>`;
+  }
+
+  function attachRidgePlotEvents(body, chart) {
+    const svg = body.querySelector('svg');
+    if (!svg) return;
+    const groups = chart.data.groups;
+
+    function resetHighlight() {
+      svg.querySelectorAll('path[data-ridx]').forEach(p => {
+        p.setAttribute('fill-opacity', '0.45');
+        p.setAttribute('stroke-width', '1.2');
+      });
+      plotTooltip.style.display = 'none';
+    }
+
+    svg.addEventListener('mouseover', e => {
+      const ridx = e.target.dataset.ridx;
+      if (ridx === undefined) { resetHighlight(); return; }
+      const g = groups[+ridx];
+      if (!g) return;
+      resetHighlight();
+      const path = svg.querySelector(`path[data-ridx="${ridx}"]`);
+      if (path) { path.setAttribute('fill-opacity', '0.7'); path.setAttribute('stroke-width', '1.8'); }
+      plotTooltip.innerHTML =
+        `<strong>${escSvg(g.label)}</strong><br>` +
+        `${g.n_cells.toLocaleString()} cells &nbsp;·&nbsp; median ${fmtTickVal(g.median)}`;
+      plotTooltip.style.display = 'block';
+    });
+
+    svg.addEventListener('mousemove', e => {
+      if (plotTooltip.style.display === 'none') return;
+      plotTooltip.style.left = (e.clientX + 14) + 'px';
+      plotTooltip.style.top  = (e.clientY - 40) + 'px';
+    });
+
+    svg.addEventListener('mouseleave', resetHighlight);
   }
 
   function renderPlotGroup(charts) {
@@ -701,13 +740,26 @@ const VIZ_ICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20
           rerenderBody();
         });
         details.appendChild(body);
+      } else if (isRidgePlot) {
+        summary.appendChild(btnGroup);
+        details.appendChild(summary);
+        const body = document.createElement('div');
+        body.className = 'plot-body';
+        try {
+          body.innerHTML = renderRidgePlotSvg(chart);
+          attachRidgePlotEvents(body, chart);
+        } catch(e) {
+          console.error('Chart render error:', chart.type, e);
+          body.innerHTML = `<p style="padding:8px;color:#dc2626">Chart render error: ${escSvg(e.message)}</p>`;
+        }
+        details.appendChild(body);
       } else {
         summary.appendChild(btnGroup);
         details.appendChild(summary);
         const body = document.createElement('div');
         body.className = 'plot-body';
         try {
-          body.innerHTML = isBarChart ? renderBarChartSvg(chart) : isRidgePlot ? renderRidgePlotSvg(chart) : renderHistogramSvg(chart);
+          body.innerHTML = isBarChart ? renderBarChartSvg(chart) : renderHistogramSvg(chart);
         } catch(e) {
           console.error('Chart render error:', chart.type, e);
           body.innerHTML = `<p style="padding:8px;color:#dc2626">Chart render error: ${escSvg(e.message)}</p>`;
