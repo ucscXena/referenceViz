@@ -232,7 +232,7 @@ def _download_bytes(s3_uri):
     return boto_client('s3').get_object(Bucket=bucket, Key=key)['Body'].read()
 
 
-_S3_READ_AHEAD = 2 * 1024 * 1024  # 2 MB read-ahead buffer
+_S3_READ_AHEAD = 256 * 1024  # 256 KB read-ahead buffer (benchmarked optimal across file sizes)
 
 
 class _S3RangeFile:
